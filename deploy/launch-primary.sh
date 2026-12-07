@@ -33,6 +33,9 @@ export VIDEO_TOKEN_FILE="$DIR/data/video-token"
 
 exec nice -n 10 taskset -c 0 "$DIR/vbt" \
   --source https://www.twitch.tv/valorant \
+  --source https://www.twitch.tv/valorant_emea \
+  --source https://www.twitch.tv/valorant_americas \
+  --source https://www.twitch.tv/valorant_pacific \
   --canonical --verbose \
   --events-file "$DIR/data/vbt-events.jsonl" \
   >> "$DIR/data/vbt.log" 2>&1
