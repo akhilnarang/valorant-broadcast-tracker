@@ -1,8 +1,11 @@
 //! Ledger and canonical-output tests.
 
+#[path = "common/ledger_doc.rs"]
+mod ledger_doc;
+
 use serde_json::{Value, json};
 use vbt::ledger;
-use vbt::tracker::{Event, ScoreMap};
+use vbt::tracker::{Event, ScoreMap, ScoreboardObservation, ScoreboardPlayer, ScoreboardTeam};
 
 fn scores(entries: &[(&str, i32)]) -> Option<ScoreMap> {
     Some(
@@ -82,10 +85,11 @@ fn test_canonical_output_includes_held_and_rejected_reads() {
 }
 
 // The ledger is the record a live run leaves behind: every tracked transition must
-// land in it as one JSON line carrying the run identity and the read's evidence.
+// land in it as one JSON line carrying the run identity and the read's evidence, and
+// docs/ledger.md must list the same kinds and keys, with none left over.
 #[test]
 fn test_ledger_writes_every_event_kind_with_its_fields() {
-    let cases: [(&str, Event, Value); 14] = [
+    let cases: [(&str, Event, Value); 18] = [
         (
             "shadow frame evidence",
             Event {
@@ -358,11 +362,147 @@ fn test_ledger_writes_every_event_kind_with_its_fields() {
                 "held": false, "pause": "tech_pause", "reason": "GEAR", "pause_since": 10,
             }),
         ),
+        (
+            "map join",
+            Event {
+                kind: "map_join".into(),
+                second: 605,
+                map: "Ascent".into(),
+                map_number: 1,
+                match_id: "match-1".into(),
+                score: scores(&[("LOUD", 5), ("EDG", 3)]),
+                riot_state: "inProgress".into(),
+                riot_blue: "LOUD".into(),
+                riot_red: "EDG".into(),
+                ..Default::default()
+            },
+            json!({
+                "second": 605, "kind": "map_join", "map": "Ascent", "map_number": 1,
+                "match_id": "match-1", "score": {"LOUD": 5, "EDG": 3}, "winner": "",
+                "source": "", "held": false,
+                "riot_state": "inProgress", "riot_blue": "LOUD", "riot_red": "EDG",
+            }),
+        ),
+        (
+            "resync",
+            Event {
+                kind: "resync".into(),
+                second: 900,
+                map: "Ascent".into(),
+                map_number: 1,
+                match_id: "match-1".into(),
+                score: scores(&[("LOUD", 6), ("EDG", 4)]),
+                read_score: scores(&[("LOUD", 6), ("EDG", 4)]),
+                previous_score: scores(&[("LOUD", 9), ("EDG", 4)]),
+                source: "contender_series".into(),
+                ..Default::default()
+            },
+            json!({
+                "second": 900, "kind": "resync", "map": "Ascent", "map_number": 1,
+                "match_id": "match-1", "score": {"LOUD": 6, "EDG": 4},
+                "read_score": {"LOUD": 6, "EDG": 4}, "previous_score": {"LOUD": 9, "EDG": 4},
+                "winner": "", "source": "contender_series", "held": false,
+            }),
+        ),
+        (
+            // The copy of a round line of a shadow run, so it carries the video's evidence.
+            "accepted round",
+            Event {
+                kind: "video_accepted".into(),
+                second: 90,
+                map: "Abyss".into(),
+                map_number: 2,
+                match_id: "match-1".into(),
+                score: scores(&[("G2", 4), ("TL", 1)]),
+                winner: "G2".into(),
+                source: "round".into(),
+                visual_left: "TL".into(),
+                visual_right: "G2".into(),
+                left_score: Some(4),
+                right_score: Some(1),
+                video_score: scores(&[("TL", 4), ("G2", 1)]),
+                ..Default::default()
+            },
+            json!({
+                "second": 90, "kind": "video_accepted", "map": "Abyss", "map_number": 2,
+                "match_id": "match-1", "score": {"G2": 4, "TL": 1}, "winner": "G2",
+                "source": "round", "held": false,
+                "visual_left": "TL", "visual_right": "G2", "left_score": 4, "right_score": 1,
+                "video_score": {"TL": 4, "G2": 1},
+            }),
+        ),
+        (
+            "scoreboard observation",
+            Event {
+                kind: "scoreboard_observation".into(),
+                second: 95,
+                map: "Abyss".into(),
+                map_number: 2,
+                match_id: "match-1".into(),
+                scoreboard: Some(ScoreboardObservation {
+                    round_displayed: Some(6),
+                    layout: "broadcast_table".into(),
+                    teams: vec![
+                        ScoreboardTeam {
+                            name: "TL".into(),
+                            score: Some(4),
+                        },
+                        ScoreboardTeam {
+                            name: String::new(),
+                            score: None,
+                        },
+                    ],
+                    players: vec![ScoreboardPlayer {
+                        team: "TL".into(),
+                        name: "nAts".into(),
+                        kda: [3, 2, 1],
+                    }],
+                }),
+                ..Default::default()
+            },
+            json!({
+                "second": 95, "kind": "scoreboard_observation", "map": "Abyss", "map_number": 2,
+                "match_id": "match-1", "score": null, "winner": "", "source": "", "held": false,
+                "scoreboard": {
+                    "round_displayed": 6, "layout": "broadcast_table",
+                    "teams": [{"name": "TL", "score": 4}, {"name": "", "score": null}],
+                    "players": [{"team": "TL", "name": "nAts", "kda": [3, 2, 1]}],
+                },
+            }),
+        ),
     ];
 
+    let mut lines: Vec<_> = ["stream_connect", "stream_failed"]
+        .map(|kind| ledger::lifecycle_record(kind, "https://example.invalid/stream", 3))
+        .into();
     for (name, event, want) in cases {
         let got = event_value(&event);
         assert_eq!(got, want, "{name}");
+        lines.push(ledger::event_record(&event));
+    }
+    for line in &lines {
+        ledger_doc::check(line, line["kind"] == "video_accepted");
+    }
+
+    let has = |kind: &str, key: &str| {
+        lines
+            .iter()
+            .any(|line| line["kind"] == kind && line.contains_key(key))
+    };
+    for row in ledger_doc::table("Kinds") {
+        for kind in ledger_doc::names(row[1]) {
+            for row in ledger_doc::table("Every line") {
+                let key = ledger_doc::names(row[1])[0];
+                assert!(has(kind, key), "no {kind} line has {key:?}");
+            }
+        }
+    }
+    for row in ledger_doc::table("Some lines") {
+        for key in ledger_doc::names(row[1]) {
+            for kind in ledger_doc::names(row[3]) {
+                assert!(has(kind, key), "no {kind} line has {key:?}");
+            }
+        }
     }
 }
 

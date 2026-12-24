@@ -14,6 +14,8 @@ use vbt_vision::recognizer::PauseRead;
 use vbt_vision::regions::{SCORE_LEFT, SCORE_RIGHT, TEAM_LEFT, TEAM_RIGHT};
 use vbt_vision::templates::Templates;
 
+mod ledger_doc;
+
 include!("../../../testdata/fixture.rs");
 
 pub fn repo_path(relative: &str) -> PathBuf {
@@ -301,11 +303,14 @@ pub fn update_active(tracker: &mut Tracker, update: impl FnOnce(&mut MapRun)) {
     update(&mut tracker.maps[index]);
 }
 
-/// Captures every emitted event into a shared vector.
+/// Captures every emitted event into a shared vector, and holds its ledger line to
+/// `docs/ledger.md`.
 pub fn capture(tracker: &mut Tracker) -> Arc<Mutex<Vec<Event>>> {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
+    let shadow = tracker.shadow;
     tracker.on_event = Some(Box::new(move |event| {
+        ledger_doc::check(&vbt::ledger::event_record(event), shadow);
         sink.lock().unwrap().push(event.clone());
     }));
     events
@@ -315,6 +320,8 @@ pub fn capture(tracker: &mut Tracker) -> Arc<Mutex<Vec<Event>>> {
 #[derive(Debug, Clone, Default)]
 pub struct PublisherState {
     pub enabled: bool,
+    /// Whether the backend refuses every write.
+    pub refuses: bool,
     pub scores: Vec<Published>,
     pub blues: Vec<String>,
     pub pauses: Vec<Option<Pause>>,
@@ -375,6 +382,9 @@ impl Publisher for FakePublisher {
         state.blues.push(blue.to_string());
         state.pauses.push(pause.cloned());
         state.seconds.push(second);
+        if state.refuses {
+            return Err(PushError("refused".into()));
+        }
         Ok(())
     }
 }

@@ -45,8 +45,8 @@ more. When streamlink has to resolve the source, that adds just under 30 MB for 
 stream it has to read keeps it running, at about 60 MB.
 
 If `vbt.log` says `resolving with streamlink instead` on every connection, Twitch no longer
-accepts vbt's own requests, and their constants need an update (see
-[Reading the stream](../docs/architecture.md#reading-the-stream)). Scores still arrive meanwhile.
+accepts vbt's own requests, and the constants at the top of `vbt/src/hls.rs` need an update. Scores
+still arrive meanwhile.
 
 The scripts also set two glibc malloc variables, which all three programs read.
 `MALLOC_MMAP_THRESHOLD_=131072` returns every freed buffer above 128 KiB to the system: glibc
@@ -63,11 +63,13 @@ the directory breaks them. Upgrade streamlink in place and restart the unit.
 
 ## First install
 
+Start in a checkout of this repository:
+
 ```sh
 mkdir -p ~/vbt ~/.config/systemd/user
+cp deploy/vbt.service ~/.config/systemd/user/
 cd ~/vbt && uv venv --python 3.11 tools
 uv pip install --python tools/bin/python "streamlink==8.6.2"
-cp deploy/vbt.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable vbt.service
 ```
@@ -83,8 +85,9 @@ Build ffmpeg in its unpacked 7.0.2 source. That needs `gcc`, `make` and `nasm`:
 make -j4 ffmpeg && cp ffmpeg ~/vbt/ffmpeg
 ```
 
-Set `BACKEND_SOCKET` in `vbt.service` to the backend's Unix socket. `launch-primary.sh`
-exits if it is unset.
+Uncomment `Environment=BACKEND_SOCKET=` in `~/.config/systemd/user/vbt.service`, set it to the
+backend's Unix socket and run `systemctl --user daemon-reload` again. `launch-primary.sh` exits
+while it is unset.
 
 ## Release
 
@@ -98,7 +101,7 @@ install -m 755 target/release/vbt ~/vbt/vbt
 cp deploy/launch-primary.sh deploy/launch.sh ~/vbt/ && chmod 755 ~/vbt/launch-*.sh
 
 systemctl --user restart vbt.service
-sleep 20
+sleep 20                                         # longer than the unit's RestartSec
 systemctl --user show vbt.service -p NRestarts   # expect 0
 ```
 
@@ -109,6 +112,21 @@ with, build ffmpeg again and copy it before the restart. vbt gets no frames from
 
 A release does not touch `tools/` or `data/`. No previous binary is kept: to roll back,
 check out the revision you want and repeat the release steps.
+
+## When something fails
+
+| Situation | What vbt does |
+| --- | --- |
+| Riot lists no live match | The stream stays closed. vbt asks Riot every 30 s. |
+| The stream stalls or ends | 30 s without a frame is a stall, and so is an ad break that long. A stall, or an end while Riot lists the match live, counts as a failure of that source: vbt stops ffmpeg and any streamlink, waits 10 s and connects again. After three failures in a row it leaves the source out for 120 s and takes the next one. The map goes on where it was. |
+| ffmpeg does not start | A failure too, but vbt tries again at once, without the 10 s wait. |
+| Riot's API fails | It keeps the last details, logs the failure and asks again after 30 s. |
+| The backend does not answer, or refuses | It logs that and writes again with the next change, or after 30 s. |
+| No score can be read for 90 s | It publishes `error`, unless a pause is on. |
+| Neither the series map order nor the strip names the map | It does not track the map and publishes nothing for it. |
+| Riot swaps the sides | It publishes `error` for up to 120 s, then the corrected score. |
+| vbt starts in the middle of a map | It publishes nothing until at least 60 s of reads agree. The [known limits](../README.md#known-limits) list what they need. |
+| The recognition model does not load | It logs a warning, names maps from the templates and reads team tags only from the crops it has learned. With `--scoreboard-context` it exits. |
 
 ## Token file
 

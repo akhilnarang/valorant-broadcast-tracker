@@ -33,7 +33,7 @@
 
 - The `PUT /api/v1/video/score` body and the ledger JSONL keys are read by other
   programs. A change to either updates the README's push contract and the ledger tables
-  in `docs/architecture.md` in the same PR.
+  in `docs/ledger.md` in the same PR.
 - When a rule or threshold changes, update `docs/architecture.md`; the code wins where
   they disagree.
 
