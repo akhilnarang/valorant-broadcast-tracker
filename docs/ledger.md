@@ -60,7 +60,7 @@ An audit key is also on every other line about a tracked map in a `--shadow` run
 | `stream_connect`, `stream_failed` | a connection was tried, or it failed. One that ends normally writes nothing |
 | `scoreboard_observation` | with `--scoreboard-context`: the buy-phase table |
 | `frame_observation` | `--shadow` only: what one frame showed |
-| `video_accepted` | `--shadow` only: repeats the line before it, which the video supports, with that line's kind as `source` |
+| `video_accepted` | `--shadow` only: repeats the line before it, with that line's kind as `source`. It follows every `map_start`, `map_join`, `round`, `sync`, `score_corroborated`, `score_rollback` and `resync` that is not `held` |
 
 Without a `map_end`, the last `video_accepted` score is partial.
 

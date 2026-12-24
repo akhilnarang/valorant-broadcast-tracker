@@ -33,10 +33,6 @@ file carries the wall clock.
 
 [docs/ledger.md](docs/ledger.md) lists the keys, kinds and sources of the events file.
 
-[docs/architecture.md](docs/architecture.md) has every rule, threshold and interface.
-[docs/shadow-audit.md](docs/shadow-audit.md) covers the read-only visual audit, and
-[docs/scoreboard-native.md](docs/scoreboard-native.md) the buy-phase table reader.
-
 ## Workspace
 
 ```text
@@ -49,7 +45,7 @@ assets/      embedded image assets: glyphs, recognizer weights and templates
 testdata/    test fixtures; the images are fetched by scripts/fetch-testdata.sh
 scripts/     check.sh with the checks that CI runs, and fetch-testdata.sh
 deploy/      example systemd unit and launch scripts
-docs/        documentation
+docs/        ledger.md, the format of the events file
 ```
 
 ## Build and test
@@ -92,7 +88,9 @@ target/release/vbt --file clip.mp4 --map-order Sunset,Split,Ascent
 target/release/vbt
 
 # Shadow: read everything, never write the token or PUT scores; the ledger goes to
-# shadow.jsonl (to stdout without --events-file).
+# shadow.jsonl (to stdout without --events-file). It uses the live writer's BACKEND_SOCKET and
+# VIDEO_TOKEN_FILE only to ask for the series map order, and reads the token file again for
+# each request. Without them it takes map names from the strip alone:
 target/release/vbt --shadow --events-file shadow.jsonl
 
 # In-process buy-phase scoreboard. ctx.json has the two teams and their rosters:
@@ -150,8 +148,9 @@ defines the body. `vbt/tests/push.rs` compares this example with a real one.
 }
 ```
 
-- **Request**: `PUT /api/v1/video/score`. Only the answer `204` counts as stored. The tracker gives up
-  after 2 s, logs any other answer, and tries again with the next write.
+- **Request**: `PUT /api/v1/video/score`. Only the answer `204` counts as stored. The backend
+  answers `401` to a bad or missing token and `422` to an invalid body. The tracker gives up after 2 s,
+  logs any other answer, and tries again with the next write.
 - **When**: at once when the score, the status, the map number, a side or the pause changes, and
   otherwise every 30 s. It writes only while Riot lists the match live, a map is tracked and the stream
   delivers frames. Nothing announces the end of a match.
@@ -195,6 +194,11 @@ defines the body. `vbt/tests/push.rs` compares this example with a real one.
   HUD, a covered strip). Only a map whose 0-0 the tracker sees can take its name from the series
   map order instead.
 - Only one stream at a time, so one live match.
+- A `.ts` recording with more than about 100 KB of audio before its video (7 s at 96 kbit/s, 4 s
+  at 160 kbit/s) gives no frames, and ffmpeg says `Output file does not contain any stream`. Copy
+  the video to an MP4 file first, with a full ffmpeg, as the build in
+  [deploy/README.md](deploy/README.md) cannot write MP4:
+  `ffmpeg -analyzeduration 100M -probesize 100M -i clip.ts -map 0:v -c copy clip.mp4`.
 
 ## Licence
 
