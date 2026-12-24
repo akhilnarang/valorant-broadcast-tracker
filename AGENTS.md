@@ -46,15 +46,7 @@
 - Cover the hot path and at most one failure case per contract. Each case should name the
   regression it guards against.
 
-There is no CI, so run these before pushing:
-
-```sh
-scripts/fetch-testdata.sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo clippy -p vbt --no-default-features --all-targets -- -D warnings
-```
+Run `scripts/check.sh` before pushing. CI runs the same script.
 
 ## Docs
 

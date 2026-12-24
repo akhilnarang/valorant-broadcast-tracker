@@ -141,10 +141,10 @@ impl Templates {
             }
             let mut ranked: Vec<(f64, u8)> = best.into_iter().map(|(d, s)| (s, d)).collect();
             ranked.sort_by(|a, b| {
-                if a.0 != b.0 {
-                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
-                } else {
+                if a.0 == b.0 {
                     b.1.cmp(&a.1)
+                } else {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
                 }
             });
             if ranked.len() < 2 {

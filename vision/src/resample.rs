@@ -77,7 +77,7 @@ fn weights(dst: usize, src: usize, filter: Filter) -> Vec<Vec<(usize, f64)>> {
             u += 1;
         }
         if sum != 0.0 {
-            for (_, w) in row.iter_mut() {
+            for (_, w) in &mut row {
                 *w /= sum;
             }
         }

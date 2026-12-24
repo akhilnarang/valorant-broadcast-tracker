@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use vbt::riot::{API_KEY, LiveRiot, Poller, RiotState};
+use vbt::riot::{API_KEY, LiveRiot, MatchDetails, Poller, RiotState};
 use vbt::tracker::Riot as RiotSource;
 
 const LIVE_BODY: &str = r#"{"data":{"schedule":{"events":[
@@ -315,7 +315,7 @@ async fn test_poll_finds_only_live_matches() {
     let state = Arc::new(Mutex::new(RiotState {
         live_now: true,
         match_id: "B".to_string(),
-        event: Some(Default::default()),
+        event: Some(MatchDetails::default()),
         frames: None,
     }));
     let riot = LiveRiot::from_state(state.clone());

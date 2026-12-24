@@ -15,6 +15,42 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+or_fun_call = "warn"
+redundant_clone = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+
+# Pixel code converts between u8, i64, usize and f64 on nearly every line.
+cast_lossless = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# Exact comparisons are meant: rounding ties, a constant stretch, a sort key.
+float_cmp = "allow"
+many_single_char_names = "allow"
+similar_names = "allow"
+# These crates are not published, and comments say only what the code does not show.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+# The tracker's rules run in a fixed order, and its tests are long scripts.
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+# Style with no effect here.
+assigning_clones = "allow"
+items_after_statements = "allow"
+unnecessary_wraps = "allow"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

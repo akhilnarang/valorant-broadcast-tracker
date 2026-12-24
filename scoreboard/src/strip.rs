@@ -104,7 +104,7 @@ pub struct MapRead {
     pub free: String,
     /// `score(free) - score`: how much better the free word explains the window.
     pub free_delta: f64,
-    /// Whether the free word supports the winning name; see [`word_matches`].
+    /// Whether the free word supports the winning name; see `word_matches`.
     pub known: bool,
     /// Whether the name clears every acceptance rule.
     pub accepted: bool,
@@ -190,8 +190,9 @@ impl Reader {
         )?;
         let free = self.free_word(&probs.0, probs.1);
         let free_score = ctc::extension(&free, &self.model.index)
-            .map(|ext| ctc::score(&probs.0, self.model.classes.len(), probs.1, &ext))
-            .unwrap_or(f64::NEG_INFINITY);
+            .map_or(f64::NEG_INFINITY, |ext| {
+                ctc::score(&probs.0, self.model.classes.len(), probs.1, &ext)
+            });
         let (upper, display) = MAP_NAMES[best.index];
         let per_char = best.score / upper.chars().count() as f64;
         let known = word_matches(&free, free_score, upper, best.score);
@@ -222,8 +223,7 @@ impl Reader {
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(index, _)| index)
-                .unwrap_or(0);
+                .map_or(0, |(index, _)| index);
             if class == 0 {
                 blanks += 1;
                 continue;

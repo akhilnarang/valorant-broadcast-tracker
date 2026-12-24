@@ -1,7 +1,5 @@
 //! Shared fakes and frame helpers for the tracker tests.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -392,10 +390,6 @@ impl StubRecognizer {
         let recognizer = StubRecognizer::default();
         *recognizer.name.lock().unwrap() = name.to_string();
         recognizer
-    }
-
-    pub fn set_name(&self, name: &str) {
-        *self.name.lock().unwrap() = name.to_string();
     }
 }
 

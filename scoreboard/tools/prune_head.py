@@ -68,7 +68,7 @@ KEPT_CHARS = ASCII + list(LATIN1)
 def class_names(model: onnx.ModelProto) -> list[str]:
     """The class list the Rust reader builds: blank, dict lines, then space."""
     meta = {p.key: p.value for p in model.metadata_props}
-    return [BLANK] + meta["character"].split("\n") + [SPACE]
+    return [BLANK, *meta["character"].split("\n"), SPACE]
 
 
 def prune(model: onnx.ModelProto, kept: list[str]) -> None:
@@ -157,7 +157,7 @@ def main() -> None:
     check_source(args.input)
     model = onnx.load(args.input)
     before = len(class_names(model))
-    prune(model, [BLANK] + KEPT_CHARS + [SPACE])
+    prune(model, [BLANK, *KEPT_CHARS, SPACE])
     onnx.checker.check_model(model)
     onnx.save(model, args.output)
     print(f"{args.input}: {before} classes -> {args.output}: {len(KEPT_CHARS) + 2}")

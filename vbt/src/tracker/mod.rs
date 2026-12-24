@@ -298,7 +298,7 @@ impl Recognizer for VisionRecognizer {
 pub struct Event {
     pub kind: String,
     pub second: i64,
-    /// Map, MatchID and MapNumber identify the run a change belongs to.
+    /// `map`, `match_id` and `map_number` identify the run a change belongs to.
     pub map: String,
     pub match_id: String,
     pub map_number: i64,
@@ -311,13 +311,13 @@ pub struct Event {
     pub source: String,
     pub held: bool,
     pub exact: Option<bool>,
-    /// pause_start/pause_end: the overlay's kind.
+    /// `pause_start`/`pause_end`: the overlay's kind.
     pub pause: String,
     /// Its reason suffix, when a template read one.
     pub reason: String,
-    /// pause_start/pause_end: the tracker second the pause's first overlay frame was seen.
+    /// `pause_start`/`pause_end`: the tracker second the pause's first overlay frame was seen.
     pub pause_since: i64,
-    /// map_start/sides_corrected: Riot's state and explicit sides for the game.
+    /// `map_start`/`sides_corrected`: Riot's state and explicit sides for the game.
     pub riot_state: String,
     pub riot_blue: String,
     pub riot_red: String,
@@ -1426,8 +1426,8 @@ impl Tracker {
             ..self.run_event(idx, event_kind, second)
         };
         if riot_game.listed {
-            event.riot_blue = riot_game.sides.blue.clone();
-            event.riot_red = riot_game.sides.red.clone();
+            event.riot_blue = riot_game.sides.blue;
+            event.riot_red = riot_game.sides.red;
         }
         self.emit(event);
     }
@@ -1533,7 +1533,20 @@ impl Tracker {
             );
         }
         let held = self.maps[idx].held.is_some();
-        if !winner.is_empty() {
+        if winner.is_empty() {
+            tracing::info!(
+                second,
+                map = %self.maps[idx].name,
+                play,
+                score = ?self.maps[idx].score_by_code(),
+                "sync"
+            );
+            let event = Event {
+                held,
+                ..self.run_event(idx, kind::SYNC, second)
+            };
+            self.emit(event);
+        } else {
             tracing::info!(
                 second,
                 map = %self.maps[idx].name,
@@ -1546,19 +1559,6 @@ impl Tracker {
                 winner,
                 held,
                 ..self.run_event(idx, kind::ROUND, second)
-            };
-            self.emit(event);
-        } else {
-            tracing::info!(
-                second,
-                map = %self.maps[idx].name,
-                play,
-                score = ?self.maps[idx].score_by_code(),
-                "sync"
-            );
-            let event = Event {
-                held,
-                ..self.run_event(idx, kind::SYNC, second)
             };
             self.emit(event);
         }
@@ -1857,8 +1857,8 @@ impl Tracker {
             ..self.run_event(idx, kind::SIDES_CORRECTED, second)
         };
         if riot.listed {
-            event.riot_blue = riot.sides.blue.clone();
-            event.riot_red = riot.sides.red.clone();
+            event.riot_blue = riot.sides.blue;
+            event.riot_red = riot.sides.red;
         }
         self.emit(event);
         // A swap never changes the score values, so the only map it could end here is
@@ -2225,7 +2225,7 @@ impl Tracker {
         };
         match result {
             Err(err) => {
-                tracing::warn!(error = %err, "push publish failed; retrying with the next heartbeat")
+                tracing::warn!(error = %err, "push publish failed; retrying with the next heartbeat");
             }
             Ok(()) => {
                 if last.as_ref() != Some(&current) {
@@ -2274,9 +2274,9 @@ impl Tracker {
     }
 
     /// Delivers one event without the shadow wrapper.
-    pub fn deliver(&mut self, event: Event) {
+    pub fn deliver(&mut self, event: &Event) {
         if let Some(callback) = self.on_event.as_mut() {
-            callback(&event);
+            callback(event);
         }
     }
 }

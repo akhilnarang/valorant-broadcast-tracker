@@ -2,6 +2,14 @@
 //! the resampler, the score-bar template readers, the map-strip and pause recognizer,
 //! and the learned team tag crops.
 
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
 pub mod frame;
 pub mod learned;
 pub mod plates;

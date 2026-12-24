@@ -16,7 +16,8 @@ if [ ! -x "$FFMPEG_BIN" ]; then
   echo "launch: missing $FFMPEG_BIN" >&2
   exit 1
 fi
-export PATH="$(dirname "$STREAMLINK_BIN"):$(dirname "$FFMPEG_BIN"):/usr/local/bin:/usr/bin:/bin"
+PATH="$(dirname "$STREAMLINK_BIN"):$(dirname "$FFMPEG_BIN"):/usr/local/bin:/usr/bin:/bin"
+export PATH
 for tool in "$STREAMLINK_BIN" "$FFMPEG_BIN"; do
   if [ "$(command -v "$(basename "$tool")")" != "$tool" ]; then
     echo "launch: $(basename "$tool") resolves to $(command -v "$(basename "$tool")"), want $tool" >&2

@@ -7,6 +7,14 @@
 //! big-endian length, then PNG or JPEG bytes. A reply is a 4-byte big-endian length, then
 //! the canonical JSON, or `null` when there is no table or the frame is unusable.
 
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
 use std::error::Error as StdError;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -67,7 +75,7 @@ fn parse_args() -> Result<Args, String> {
             "--bench" => {
                 args.bench = value("--bench")?
                     .parse()
-                    .map_err(|_| "--bench needs a non-negative integer".to_string())?
+                    .map_err(|_| "--bench needs a non-negative integer".to_string())?;
             }
             "--serve" => args.serve = true,
             "-h" | "--help" => {
@@ -87,6 +95,12 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() -> ExitCode {
+    if vbt_scoreboard::debug_enabled() {
+        tracing_subscriber::fmt()
+            .with_writer(io::stderr)
+            .with_max_level(tracing::Level::DEBUG)
+            .init();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

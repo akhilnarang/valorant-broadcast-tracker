@@ -1,7 +1,7 @@
 //! The backend's video context source. It holds the latest context for the live match and satisfies
 //! the tracker's `MapOrder` boundary.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::push::{Context, Pusher};
@@ -40,7 +40,7 @@ impl ContextSource {
     /// Drops the cached context, so a previous match's names cannot name the next
     /// match's maps.
     pub fn clear(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         *inner = Inner::default();
     }
 
@@ -70,7 +70,7 @@ impl ContextSource {
             );
             return;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.context = value.clone();
         inner.riot_match = riot_match.clone();
         drop(inner);
@@ -87,7 +87,7 @@ impl MapOrder for ContextSource {
     /// The veto name for a game number, or `""` when the cached context does not
     /// name that game.
     fn map_name(&self, match_id: &str, map_number: i64) -> String {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if match_id.is_empty()
             || match_id != inner.riot_match
             || map_number < 1
@@ -100,7 +100,7 @@ impl MapOrder for ContextSource {
 
     /// The veto/context's competitors only for its bound Riot match.
     fn team_codes(&self, match_id: &str) -> Option<Vec<String>> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if match_id != inner.riot_match {
             return None;
         }

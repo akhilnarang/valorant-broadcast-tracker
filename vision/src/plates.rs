@@ -20,42 +20,30 @@ impl Lr {
     /// Parses `digits_lr.bin`: i32 classes, i32 features, i32 ids, f32 intercepts,
     /// f32 coefficients row-major, all little-endian.
     pub fn parse(raw: &[u8]) -> Result<Lr, Error> {
-        let mut pos = 0usize;
-        let take = |pos: &mut usize, n: usize| -> Result<&[u8], Error> {
-            if *pos + n > raw.len() {
-                return Err(Error::Model("digits_lr.bin is truncated".into()));
-            }
-            let slice = &raw[*pos..*pos + n];
-            *pos += n;
-            Ok(slice)
+        let truncated = || Error::Model("digits_lr.bin is truncated".into());
+        let [classes, features, words @ ..] = raw.as_chunks::<4>().0 else {
+            return Err(truncated());
         };
-        let classes = i32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
-        let features = i32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
+        let (classes, features) = (i32::from_le_bytes(*classes), i32::from_le_bytes(*features));
         if classes <= 0 || features <= 0 {
             return Err(Error::Model("digits_lr.bin has bad dimensions".into()));
         }
         let (classes, features) = (classes as usize, features as usize);
-        let ids = take(&mut pos, classes * 4)?;
-        let intercepts = take(&mut pos, classes * 4)?;
-        let coef = take(&mut pos, classes * features * 4)?;
-        let mut class_ids = Vec::with_capacity(classes);
-        for i in 0..classes {
-            class_ids.push(i32::from_le_bytes(ids[i * 4..i * 4 + 4].try_into().unwrap()) as u8);
+        if words.len() < classes * (2 + features) {
+            return Err(truncated());
         }
-        let intercept = (0..classes)
-            .map(|i| f32::from_le_bytes(intercepts[i * 4..i * 4 + 4].try_into().unwrap()) as f64)
-            .collect();
-        let mut weights = vec![vec![0f64; features]; classes];
-        for (c, row) in weights.iter_mut().enumerate() {
-            for (f, weight) in row.iter_mut().enumerate() {
-                let i = (c * features + f) * 4;
-                *weight = f32::from_le_bytes(coef[i..i + 4].try_into().unwrap()) as f64;
-            }
-        }
+        let (ids, words) = words.split_at(classes);
+        let (intercepts, weights) = words.split_at(classes);
+        let floats = |words: &[[u8; 4]]| -> Vec<f64> {
+            words
+                .iter()
+                .map(|w| f32::from_le_bytes(*w) as f64)
+                .collect()
+        };
         Ok(Lr {
-            classes: class_ids,
-            coef: weights,
-            intercept,
+            classes: ids.iter().map(|id| i32::from_le_bytes(*id) as u8).collect(),
+            coef: weights.chunks(features).take(classes).map(floats).collect(),
+            intercept: floats(intercepts),
         })
     }
 
@@ -75,11 +63,11 @@ impl Lr {
             }
         }
         let mut total = 0.0;
-        for v in logits.iter_mut() {
+        for v in &mut logits {
             *v = (*v - best).exp();
             total += *v;
         }
-        for v in logits.iter_mut() {
+        for v in &mut logits {
             *v /= total;
         }
         logits
@@ -156,7 +144,7 @@ pub fn segment(f: &Frame) -> (Vec<u8>, Vec<Rect>) {
     let mut mask_gray = gray.clone();
     let mean: f64 = gray.iter().map(|v| *v as f64).sum::<f64>() / gray.len() as f64;
     if mean > 128.0 {
-        for v in mask_gray.iter_mut() {
+        for v in &mut mask_gray {
             *v = 255 - *v;
         }
     }
@@ -385,7 +373,7 @@ fn median_int(values: &[usize]) -> f64 {
     if sorted.len() % 2 == 1 {
         sorted[mid] as f64
     } else {
-        (sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0
+        f64::midpoint(sorted[mid - 1] as f64, sorted[mid] as f64)
     }
 }
 

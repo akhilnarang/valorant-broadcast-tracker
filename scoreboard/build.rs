@@ -3,7 +3,7 @@
 //! Set `VBT_SCOREBOARD_MODEL` to the absolute path of a local copy to skip the download. Otherwise the model
 //! is downloaded once and kept in `OUT_DIR`. Either way its sha256 must match.
 
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{env, fmt::Write as _, fs, path::PathBuf, process::Command};
 
 const URL: &str = "https://files.akhilnarang.dev/cdn/valorant/ocr/v1/PP-OCRv6_rec_pruned.onnx";
 const SHA256: &str = "8c857f945502eab54827376bee605c81e01faccbc269538ab3d096a8764500fc";
@@ -23,9 +23,7 @@ fn main() {
         (download(), URL.to_string())
     };
     let got = sha256(&bytes);
-    if got != SHA256 {
-        panic!("{source}: sha256 is {got}, expected {SHA256}");
-    }
+    assert_eq!(got, SHA256, "sha256 of {source}");
     fs::write(&out, bytes).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
 }
 
@@ -34,18 +32,19 @@ fn download() -> Vec<u8> {
         .args(["-fsSL", "--retry", "3", URL])
         .output()
         .unwrap_or_else(|e| panic!("run curl: {e}"));
-    if !curl.status.success() {
-        panic!(
-            "download {URL}: {}; set VBT_SCOREBOARD_MODEL to the absolute path of a local copy",
-            String::from_utf8_lossy(&curl.stderr).trim()
-        );
-    }
+    assert!(
+        curl.status.success(),
+        "download {URL}: {}; set VBT_SCOREBOARD_MODEL to the absolute path of a local copy",
+        String::from_utf8_lossy(&curl.stderr).trim()
+    );
     curl.stdout
 }
 
 fn sha256(bytes: &[u8]) -> String {
     hmac_sha256::Hash::hash(bytes)
         .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
