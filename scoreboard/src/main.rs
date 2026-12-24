@@ -5,7 +5,10 @@
 //!
 //! The daemon reads frames on stdin and writes results on stdout. A request is a 4-byte
 //! big-endian length, then PNG or JPEG bytes. A reply is a 4-byte big-endian length, then
-//! the canonical JSON, or `null` when there is no table or the frame is unusable.
+//! the canonical JSON, or `null` when there is no table or the frame is unusable. Why a frame
+//! is unusable goes to stderr. The daemon exits with 0 when stdin ends before a request's
+//! length is complete, and with 1 when it ends inside the image or a length is over
+//! `MAX_PAYLOAD`.
 
 #![forbid(unsafe_code)]
 #![warn(

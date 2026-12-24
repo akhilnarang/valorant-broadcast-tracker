@@ -110,6 +110,10 @@ with, build ffmpeg again and copy it before the restart. vbt gets no frames from
 `select` filter, so the launch script exits then: `NRestarts` rises, and the reason is in
 `journalctl --user -u vbt.service`.
 
+Before a release that changes what vbt reads, run the new build next to the live writer during a
+match and compare the two ledgers. Give it `--shadow` and an `--events-file` and `--tag-crops` of
+its own.
+
 A release does not touch `tools/` or `data/`. No previous binary is kept: to roll back,
 check out the revision you want and repeat the release steps.
 
@@ -119,6 +123,7 @@ check out the revision you want and repeat the release steps.
 | --- | --- |
 | Riot lists no live match | The stream stays closed. vbt asks Riot every 30 s. |
 | The stream stalls or ends | 30 s without a frame is a stall, and so is an ad break that long. A stall, or an end while Riot lists the match live, counts as a failure of that source: vbt stops ffmpeg and any streamlink, waits 10 s and connects again. After three failures in a row it leaves the source out for 120 s and takes the next one. The map goes on where it was. |
+| ffmpeg or the network falls further behind than the playlist reaches back, 30 s on Twitch | It logs `segments went by unread` and goes on with the oldest segment still listed. |
 | ffmpeg does not start | A failure too, but vbt tries again at once, without the 10 s wait. |
 | Riot's API fails | It keeps the last details, logs the failure and asks again after 30 s. |
 | The backend does not answer, or refuses | It logs that and writes again with the next change, or after 30 s. |

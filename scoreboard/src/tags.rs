@@ -4,6 +4,9 @@
 //! It needs no per-team asset, so it reads teams the learned crops in
 //! `vbt_vision::learned` have not seen yet, and teaches them.
 //!
+//! The live decode only passes on `ROWS` in `vbt/src/stream.rs`, so a tag line outside those
+//! rows reads as black.
+//!
 //! Measured over labelled gameplay frames of 23 teams at 720p: no side was accepted as the
 //! wrong team. Per-side read rates with the raw crop alone, then with the stretched
 //! variants of [`STRETCHES`]: TL 7/240 to 181/240, T1 1/247 to 240/248, KC 87/98 to 94/98

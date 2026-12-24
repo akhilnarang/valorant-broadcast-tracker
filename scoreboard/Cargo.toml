@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 vbt-vision = { path = "../vision" }
+# 0.25 and later need Rust 1.94. Raise `rust-version` and the version in README.md with it.
 rten = { version = "0.24", default-features = false, features = ["onnx_format"] }
 rten-tensor = "0.24"
 image.workspace = true

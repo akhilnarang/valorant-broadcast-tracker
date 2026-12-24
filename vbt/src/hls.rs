@@ -594,6 +594,8 @@ impl Playlist {
                     });
                     info.1 = "";
                     sequence += 1;
+                    // The date of a segment that is listed without one. streamlink works it out
+                    // for prefetch segments only.
                     date = date.and_then(|date| after(date, duration));
                     discontinuity &= prefetch;
                 }
