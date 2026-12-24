@@ -4,9 +4,9 @@
 //! detector and no free-text OCR: every cell holds a string from a known set (roster names,
 //! `0`..`99`, `ROUND 1`..`ROUND 50`, the two match tags), so each candidate's CTC
 //! log-likelihood is scored and accepted only past a margin over the runner-up. Team scores
-//! come from the logistic-regression plate reader in `vbt-vision`, not the model.
-//!
-//! See `docs/scoreboard-native.md` in the repository root for the measurements and rules.
+//! come from the logistic-regression plate reader in `vbt-vision`, not the model. Names are
+//! scored against the roster because the broadcast's font is not available and a new roster
+//! has no templates.
 
 #![forbid(unsafe_code)]
 #![warn(

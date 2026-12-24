@@ -3,10 +3,15 @@
 //!
 //! No picture refers to a non-reference picture, and none refers back past a keyframe. So
 //! three things can go: the non-reference pictures `fps=1` does not pick, the pictures
-//! between the last pick before a keyframe and that keyframe, and every other stream.
+//! between the last pick before a keyframe and that keyframe, and every other stream. ffmpeg
+//! then decodes 12 of 30 pictures a second on the VCT channel, and at least three quarters of
+//! them on channels without non-reference pictures.
 //!
 //! ffmpeg lets go of a pick only when it has later pictures. It gets small ones made here, so
 //! that it need not decode real ones for that or wait for them.
+//!
+//! Frames can still differ after a break in a stream that declares no frame rate and after
+//! missing bytes, and a stream cut inside a picture can give one more.
 
 use std::mem;
 
@@ -156,6 +161,8 @@ impl Thinner {
             }
             let mut data = payload(packet);
             if let Some((times, rest)) = pes(data) {
+                // Twitch gives every picture a PTS, so a missing one is not worked out as
+                // ffmpeg would.
                 self.latest = times.unwrap_or(self.latest);
                 data = rest;
             }
@@ -453,7 +460,8 @@ fn delimiter(data: &[u8]) -> Option<usize> {
 /// What a sequence parameter set says.
 #[derive(Default)]
 struct Sequence {
-    /// How long a picture lasts, or zero.
+    /// How long a picture lasts, or zero. It is used even when wrong, as ffmpeg does: the VCT
+    /// channel's 720p recordings declare 1000 pictures a second.
     duration: i64,
     id: u64,
     /// How many bits a picture's number and its place in the order of showing have.

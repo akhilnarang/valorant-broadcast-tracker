@@ -16,12 +16,15 @@ pub const FRAME_HEIGHT: usize = 720;
 /// The size of one RGB24 frame.
 pub const FRAME_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 3;
 
-/// Below this the recognizer re-reads the score.
+/// Below this the recognizer re-reads the score. No bar stops real digits from another
+/// overlay, which read at up to 1.0. The two-read confirmation, the suspect hold and the
+/// one-round rule do.
 pub const TEMPLATE_MIN_CONFIDENCE: f64 = 0.65;
 /// The recognizer also re-reads scores and the map strip this often.
 pub const RECOGNIZER_EVERY_SECOND: i64 = 5;
 /// After this many tag OCR reads in a row that name neither team, the screen most likely
-/// shows other teams, and only the scheduled and jump reads still run the OCR.
+/// shows other teams, and only the scheduled and jump reads still run the OCR. The longest run
+/// of refusals that still ended in a read was 8 frames.
 pub const TAG_REFUSALS: i64 = 15;
 /// Fastest spacing between two score changes: 30 s buy + 7 s end phase + ~8 s of play.
 pub const MIN_ROUND_SECONDS: i64 = 45;
@@ -36,6 +39,14 @@ pub const CONTENDER_GAP_SECONDS: i64 = 180;
 /// A series this old with this many reads makes the run's score doubtful, so it publishes as an error.
 pub const CONTENDER_DOUBT_SECONDS: i64 = 20;
 pub const CONTENDER_DOUBT_READS: i64 = 3;
+// A series is in doubt before it can replace the run's score.
+const _: () = assert!(
+    CONTENDER_DOUBT_SECONDS < CONTENDER_MIN_SECONDS
+        && CONTENDER_MIN_SECONDS <= CONTENDER_STABLE_SECONDS
+        && CONTENDER_DOUBT_READS < CONTENDER_MIN_READS
+);
+/// A run with a side on this many rounds can have ended behind a cut that hid the last two.
+pub const LATE_ROUNDS: i32 = 11;
 /// At match point, this long without the gameplay HUD arms a hidden end.
 pub const PENDING_END_SECONDS: i64 = 20;
 /// This long without a matching read, the tracker reports an error.
@@ -44,6 +55,8 @@ pub const UNREAD_SECONDS: i64 = 90;
 pub const HEARTBEAT_SECONDS: u64 = 30;
 /// How long Riot must keep reporting the exact reverse of a run's sides before the run swaps.
 pub const REVERSAL_STABLE_SECONDS: i64 = 120;
+// One answer served again from a cache must not swap them.
+const _: () = assert!(REVERSAL_STABLE_SECONDS >= crate::riot::CACHE_SECONDS);
 /// A pause starts on two consecutive overlay frames, and ends on two consecutive
 /// frames without one, each showing the gameplay HUD.
 pub const PAUSE_CONFIRM_FRAMES: i64 = 2;
@@ -81,6 +94,14 @@ pub mod kind {
     pub const FRAME_OBSERVATION: &str = "frame_observation";
     pub const VIDEO_ACCEPTED: &str = "video_accepted";
     pub const SCOREBOARD_OBSERVATION: &str = "scoreboard_observation";
+    pub const STREAM_CONNECT: &str = "stream_connect";
+    pub const STREAM_FAILED: &str = "stream_failed";
+}
+
+/// Riot's states of a game that the tracker acts on.
+pub mod game_state {
+    pub const IN_PROGRESS: &str = "inProgress";
+    pub const COMPLETED: &str = "completed";
 }
 
 /// The event sources the tracker attributes changes to.
@@ -107,6 +128,13 @@ pub struct Score {
     pub right: i32,
 }
 
+impl Score {
+    /// Whether the score ends a map: 13 rounds or more, two ahead.
+    pub fn won(self) -> bool {
+        self.left.max(self.right) >= 13 && (self.left - self.right).abs() >= 2
+    }
+}
+
 /// The teams by side of the score bar.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Sides {
@@ -122,7 +150,8 @@ pub struct Team {
     pub name: String,
 }
 
-/// Riot's view of one game, logged for diagnosing side reversals.
+/// Riot's view of one game, logged for diagnosing side reversals. Open question: whether
+/// `inProgress` means the sides are final.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RiotGame {
     pub state: String,
@@ -334,7 +363,9 @@ pub struct Event {
     pub scoreboard: Option<ScoreboardObservation>,
 }
 
-/// A run of rejected but mutually consistent reads that may replace the run's score.
+/// A run of rejected but mutually consistent reads that may replace the run's score. A
+/// highlight clip can leave a false high score standing for minutes. This is how the run
+/// recovers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Contender {
     /// The first read of the series.
@@ -401,14 +432,18 @@ pub struct MapRun {
     pub candidate: Option<Score>,
     /// The second `candidate` was first read.
     pub candidate_since: i64,
-    /// Suspect marks a candidate that emerged from a visible but unreadable plate.
+    /// Suspect marks a candidate that emerged from a visible but unreadable plate. A partly
+    /// covered digit can read as another one on the next frame: the Lotus banner made an 8 a 9
+    /// at 0.97.
     pub suspect: bool,
     /// A one-round, map-winning gameplay read of the match-point leader, while no
     /// second read has confirmed it: the second it was read, the pair, and whether
-    /// it emerged from an unreadable plate (suspect, so adoption keeps the hold).
+    /// it emerged from an unreadable plate (suspect, so adoption keeps the hold). Accepted
+    /// risk: one false 13-x read on the last gameplay frame ends the map a round early.
     pub final_read: Option<(i64, Score, bool)>,
     /// While a suspect change's publication is withheld: the second it was last recorded,
-    /// and the last corroborated score keyed by team code, before the change.
+    /// and the last corroborated score keyed by team code, before the change. This publishes
+    /// about four real rounds per broadcast 5 to 9 s late.
     pub held: Option<(i64, ScoreMap)>,
     /// A rejected but consistent read series that may replace the run's score.
     pub contender: Option<Contender>,
@@ -693,6 +728,7 @@ impl Tracker {
     fn process_frame(&mut self, second: i64, frame: &Frame) -> (scene::Scene, Option<Score>) {
         let frame_scene = scene::scene_of(frame);
         let prev_withheld = self.prev_plate_withheld; // the previous frame's plate state
+        // Read on every scene: red arena lighting makes some pause frames look like gameplay.
         self.update_pause(second, frame);
         let score_on_screen = frame_scene == scene::Scene::Gameplay
             || (frame_scene == scene::Scene::Replay && scene::score_visible(frame));
@@ -769,7 +805,7 @@ impl Tracker {
                 // its last rounds. Its boundary then also needs the strip to name a later
                 // game of a known veto, since no winner proves the map over.
                 let boundary = run.is_some_and(|r| {
-                    let late = r.score.left.max(r.score.right) >= 11
+                    let late = r.score.left.max(r.score.right) >= LATE_ROUNDS
                         && (veto_number > r.map_number
                             || self.veto_name(&match_id, r.map_number + 1).is_empty());
                     strip_changed && (r.ended || !r.match_point_leader().is_empty() || late)
@@ -878,9 +914,10 @@ impl Tracker {
             } else {
                 pair.right
             };
+            // `won` alone would also take a win of the other side.
             let winning = !leader.is_empty()
                 && leader_rounds >= 13
-                && (pair.left - pair.right).abs() >= 2
+                && pair.won()
                 && valid_map_score(pair)
                 && advance_of(self.maps[idx].score, pair) == Some(1);
             if frame_scene == scene::Scene::Gameplay && winning {
@@ -949,7 +986,8 @@ impl Tracker {
     }
 
     /// Settles one side's score: a confident template wins unless the recognizer was
-    /// forced or disagrees; an unsure template never decides alone.
+    /// forced or disagrees; an unsure template never decides alone. On player-camera shots
+    /// the plates show agent portraits, which match digits weakly.
     fn read_side(
         &self,
         frame: &Frame,
@@ -1225,8 +1263,7 @@ impl Tracker {
         }
         // 0-0 belongs to the existing start path; a finished or impossible score is
         // another map's end state.
-        let finished = pair.left.max(pair.right) >= 13 && (pair.left - pair.right).abs() >= 2;
-        if pair == Score::default() || !valid_map_score(pair) || finished {
+        if pair == Score::default() || !valid_map_score(pair) || pair.won() {
             self.join = None;
             return;
         }
@@ -1487,7 +1524,6 @@ impl Tracker {
             read_score.insert(self.maps[idx].right_code.clone(), pair.right);
             let event = Event {
                 read_score: Some(read_score),
-                held: self.maps[idx].held.is_some(),
                 ..self.run_event(idx, kind::REJECT, second)
             };
             self.emit(event);
@@ -1517,7 +1553,6 @@ impl Tracker {
             let event = Event {
                 score: Some(held_score),
                 read_score: Some(read_score),
-                held: true,
                 ..self.run_event(idx, kind::SCORE_HELD, second)
             };
             self.emit(event);
@@ -1532,7 +1567,6 @@ impl Tracker {
                 "score recorded from an unreadable plate; publication withheld"
             );
         }
-        let held = self.maps[idx].held.is_some();
         if winner.is_empty() {
             tracing::info!(
                 second,
@@ -1541,11 +1575,7 @@ impl Tracker {
                 score = ?self.maps[idx].score_by_code(),
                 "sync"
             );
-            let event = Event {
-                held,
-                ..self.run_event(idx, kind::SYNC, second)
-            };
-            self.emit(event);
+            self.emit(self.run_event(idx, kind::SYNC, second));
         } else {
             tracing::info!(
                 second,
@@ -1557,7 +1587,6 @@ impl Tracker {
             );
             let event = Event {
                 winner,
-                held,
                 ..self.run_event(idx, kind::ROUND, second)
             };
             self.emit(event);
@@ -1643,13 +1672,13 @@ impl Tracker {
         {
             return;
         }
-        // At match point, or with a side on 11 or more (the strip gate's `late`), a
-        // series that opened at 0-0 and is at most half the run's rounds is the next
+        // At match point, or with a side on `LATE_ROUNDS` or more (the strip gate's `late`),
+        // a series that opened at 0-0 and is at most half the run's rounds is the next
         // map's opening, not a correction: the map ends as it would at the next map's
         // start, and that map starts at the series' score when the veto names it. A
         // series that opened mid-map corrects a false high score.
         if (!self.maps[idx].match_point_leader().is_empty()
-            || run_score.left.max(run_score.right) >= 11)
+            || run_score.left.max(run_score.right) >= LATE_ROUNDS)
             && c.first == Score::default()
             && 2 * (c.latest.left + c.latest.right) <= run_score.left + run_score.right
         {
@@ -1730,10 +1759,7 @@ impl Tracker {
     /// Ends the map when the score reaches 13 with a two-round lead.
     pub fn end_map_if_complete(&mut self, idx: usize, second: i64) {
         let score = self.maps[idx].score;
-        if self.maps[idx].ended
-            || score.left.max(score.right) < 13
-            || (score.left - score.right).abs() < 2
-        {
+        if self.maps[idx].ended || !score.won() {
             return;
         }
         self.maps[idx].ended = true;
@@ -1772,6 +1798,10 @@ impl Tracker {
     /// Settles the active map's team labels against Riot: a provisional run adopts
     /// Riot's real codes at once, while a reversal applies only after Riot has
     /// reported it for `REVERSAL_STABLE_SECONDS`.
+    ///
+    /// Riot reversed 5 of 15 map starts between 29 Sep and 1 Oct 2026, 42 to 218 s in, and
+    /// never marks sides as final. Waiting for a reversal that usually never comes would
+    /// silence the map, so scores are published at once and corrected later.
     pub fn correct_sides(&mut self, second: i64) {
         let Some(idx) = self.active else {
             return;
@@ -1849,10 +1879,8 @@ impl Tracker {
             pending_since = ?pending_since,
             "sides corrected"
         );
-        let held = self.maps[idx].held.is_some();
         let riot = self.maps[idx].riot.clone();
         let mut event = Event {
-            held,
             riot_state: riot.state.clone(),
             ..self.run_event(idx, kind::SIDES_CORRECTED, second)
         };
@@ -1889,12 +1917,13 @@ impl Tracker {
         }
         let number = self.riot.map_number(0);
         match self.riot.game_state(number) {
-            Some(state) if state == "inProgress" => (number, true),
+            Some(state) if state == game_state::IN_PROGRESS => (number, true),
             _ => (0, false),
         }
     }
 
-    /// An event of `kind` for run `idx`, carrying the run's identity and current score.
+    /// An event of `kind` for run `idx`, carrying the run's identity and current score, and
+    /// whether that score is held.
     fn run_event(&self, idx: usize, kind: &str, second: i64) -> Event {
         Event {
             kind: kind.to_string(),
@@ -1903,6 +1932,7 @@ impl Tracker {
             match_id: self.maps[idx].match_id.clone(),
             map_number: self.maps[idx].map_number,
             score: Some(self.maps[idx].score_by_code()),
+            held: self.maps[idx].held.is_some(),
             ..Default::default()
         }
     }
@@ -1927,7 +1957,8 @@ impl Tracker {
         }
     }
 
-    /// The team Riot's series tally shows as having won the run's map, or `""`.
+    /// The team Riot's series tally shows as having won the run's map, or `""`. Riot lists no
+    /// winner per game, so it is the team whose series tally rose.
     pub fn riot_winner(&self, idx: usize) -> String {
         let riot_wins = self.riot.game_wins();
         let mut gained = Vec::new();
@@ -1968,7 +1999,7 @@ impl Tracker {
         if self.maps[idx].ended {
             if (self.maps[idx].guessed || self.maps[idx].winner.is_empty())
                 && match_id == self.riot.match_id()
-                && self.riot.game_state(number).as_deref() == Some("completed")
+                && self.riot.game_state(number).as_deref() == Some(game_state::COMPLETED)
             {
                 let winner = self.riot_winner(idx);
                 if !winner.is_empty() && winner != self.maps[idx].winner {
@@ -1980,12 +2011,13 @@ impl Tracker {
         }
         if self.maps[idx].baseline_settled
             || match_id != self.riot.match_id()
-            || (number > 1 && self.riot.game_state(number - 1).as_deref() != Some("completed"))
+            || (number > 1
+                && self.riot.game_state(number - 1).as_deref() != Some(game_state::COMPLETED))
         {
             return;
         }
         self.maps[idx].baseline_settled = true;
-        if number <= 1 || self.riot.game_state(number).as_deref() == Some("completed") {
+        if number <= 1 || self.riot.game_state(number).as_deref() == Some(game_state::COMPLETED) {
             return;
         }
         let wins = self.riot.game_wins();
@@ -2017,7 +2049,8 @@ impl Tracker {
     /// winner. Riot's later credit settles a guess or a missing winner.
     fn close_at_next_map(&mut self, idx: usize, second: i64) {
         let mut winner = String::new();
-        if self.riot.game_state(self.maps[idx].map_number).as_deref() == Some("completed") {
+        if self.riot.game_state(self.maps[idx].map_number).as_deref() == Some(game_state::COMPLETED)
+        {
             winner = self.riot_winner(idx);
         }
         if winner.is_empty() {
@@ -2111,11 +2144,7 @@ impl Tracker {
             self.last_gameplay_full = Some(second);
             if self.pending_since.is_some() {
                 tracing::info!(second, map = %self.maps[idx].name, "pending map end cleared");
-                let event = Event {
-                    held: self.maps[idx].held.is_some(),
-                    ..self.run_event(idx, kind::PENDING_CLEARED, second)
-                };
-                self.emit(event);
+                self.emit(self.run_event(idx, kind::PENDING_CLEARED, second));
                 self.pending_since = None;
             }
             return;
@@ -2144,7 +2173,6 @@ impl Tracker {
             tracing::info!(second, map = %self.maps[idx].name, leader = %leader, "map end pending");
             let event = Event {
                 winner: leader,
-                held: self.maps[idx].held.is_some(),
                 ..self.run_event(idx, kind::PENDING_END, second)
             };
             self.emit(event);
@@ -2153,7 +2181,7 @@ impl Tracker {
             return;
         }
         let state = self.riot.game_state(self.maps[idx].map_number);
-        if state.as_deref() != Some("completed") {
+        if state.as_deref() != Some(game_state::COMPLETED) {
             return;
         }
         let winner = self.riot_winner(idx);

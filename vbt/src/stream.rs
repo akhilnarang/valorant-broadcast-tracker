@@ -18,21 +18,30 @@ use crate::cancel::{CancellationFlag, cancelled, sleep_cancelled};
 use crate::hls;
 use crate::thin::Thinner;
 use crate::tracker::Riot as RiotSource;
-use crate::tracker::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, Tracker};
+use crate::tracker::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, Tracker, kind};
 
-/// The decode's filter, exact. `start_time` repeats the first picture for the seconds before
-/// it. `untile` cuts each frame into strips of 24 rows, and `select` passes on [`ROWS`].
-/// ffmpeg queues up to eight of its outputs, which are far less than eight frames this way.
-const DECODE_VF: &str = "fps=1:start_time=0,scale=1280:720:flags=fast_bilinear,format=rgb24,\
-    untile=1x30,select='lt(mod(n,30),2)+between(mod(n,30),6,7)+gte(mod(n,30),21)'";
-/// The rows of a frame that some reader looks at.
-const ROWS: [Range<usize>; 3] = [0..48, 144..192, 504..720];
+/// The decode's filter, exact but for the frame's size and the number of strips.
+///
+/// `start_time` repeats the first picture for the seconds before it. By default ffmpeg has
+/// frames for those seconds only when there is audio, and they show the first pick. `untile`
+/// cuts each frame into strips, and `select` passes on [`ROWS`]. ffmpeg queues up to eight of
+/// its outputs, which are far less than eight frames this way.
+const DECODE_VF: &str = "fps=1:start_time=0,scale=WIDTH:HEIGHT:flags=fast_bilinear,format=rgb24,\
+    untile=1xSTRIPS,select='lt(mod(n,STRIPS),2)+between(mod(n,STRIPS),6,7)+gte(mod(n,STRIPS),21)'";
+const STRIPS: usize = 30;
+/// The rows of a strip.
+const STRIP: usize = FRAME_HEIGHT / STRIPS;
+const _: () = assert!(FRAME_HEIGHT.is_multiple_of(STRIPS));
+const _: () = assert!(STRIP == 24, "DECODE_VF and ROWS count strips of 24 rows");
+/// The rows of a frame that some reader looks at, in the strips that `select` passes on.
+const ROWS: [Range<usize>; 3] = [0..2 * STRIP, 6 * STRIP..8 * STRIP, 21 * STRIP..FRAME_HEIGHT];
 /// Without it ffmpeg threads by the cores it may use, which costs memory and holds frames
 /// back.
 const ONE_THREAD: [&str; 2] = ["-threads", "1"];
 /// What a pipe holds.
 pub(crate) const PIPE_BYTES: usize = 1 << 16;
-/// How long without a frame counts as a stalled stream.
+/// How long without a frame counts as a stalled stream. No frames arrive during an ad break,
+/// so one this long counts as a stall.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Benches a source after this many consecutive failures.
 pub const SOURCE_FAILURES: u32 = 3;
@@ -78,7 +87,13 @@ pub fn spawn_decoder(input: &[&str], stdin: Stdio) -> io::Result<(Child, ChildSt
         // A new picture size would otherwise start `fps` again, from second 0.
         .args(["-reinit_filter", "0"])
         .args(input)
-        .args(["-an", "-vf", DECODE_VF])
+        .args(["-an", "-vf"])
+        .arg(
+            DECODE_VF
+                .replace("WIDTH", &FRAME_WIDTH.to_string())
+                .replace("HEIGHT", &FRAME_HEIGHT.to_string())
+                .replace("STRIPS", &STRIPS.to_string()),
+        )
         .args(ONE_THREAD)
         // By default this queue behind the encoder holds eight strips.
         .args(["-thread_queue_size", "1"])
@@ -100,7 +115,8 @@ pub fn spawn_decoder(input: &[&str], stdin: Stdio) -> io::Result<(Child, ChildSt
 /// Starts ffmpeg decoding what is written to its input.
 fn spawn_piped_decoder() -> io::Result<(Child, ChildStdin, ChildStdout)> {
     // Before its first frame ffmpeg by default looks at 5 s of pictures, which a thinned
-    // stream takes longer to fill, and it keeps room for 5 MB of them.
+    // stream takes longer to fill, and it keeps room for 5 MB of them. The video of a stream
+    // that is not thinned has to start within that too.
     let input = [
         "-analyzeduration",
         "1000000",
@@ -387,9 +403,10 @@ pub fn replay(cancel: &CancellationFlag, tracker: &mut Tracker, path: &str) -> i
 }
 
 /// Opens the live stream while Riot lists a live match, rotating sources and
-/// reconnecting when the stream ends or stalls. `load` gives the tracker its readers, which
-/// it has only while a stream is open: they are most of the memory it needs without one.
-/// `lifecycle` receives the stream lifecycle lines; they go only to the events-file ledger.
+/// reconnecting when the stream ends or stalls. A rerun between matches is therefore never
+/// read as live. `load` gives the tracker its readers, which it has only while a stream is
+/// open: they are most of the memory it needs without one. `lifecycle` receives the stream
+/// lifecycle lines; they go only to the events-file ledger.
 pub fn live(
     runtime: &Handle,
     cancel: &CancellationFlag,
@@ -425,7 +442,7 @@ pub fn live(
             continue;
         }
         tracing::info!(stream = %url, second, "connecting");
-        lifecycle("stream_connect", &url, second);
+        lifecycle(kind::STREAM_CONNECT, &url, second);
         let (decoder, frames, feeder) = match open_stream(runtime, &url) {
             Ok(opened) => opened,
             Err(error) => {
@@ -434,7 +451,7 @@ pub fn live(
                 // The attempt still has an outcome: without this line the ledger
                 // shows connects that never end, including the ones that benched
                 // their source.
-                lifecycle("stream_failed", &url, second);
+                lifecycle(kind::STREAM_FAILED, &url, second);
                 continue;
             }
         };
@@ -461,7 +478,7 @@ pub fn live(
         }
         if consumption.outcome == Outcome::Failed {
             let benched = pool.fail(&url, Instant::now());
-            lifecycle("stream_failed", &url, second);
+            lifecycle(kind::STREAM_FAILED, &url, second);
             tracing::warn!(
                 stream = %url,
                 second,

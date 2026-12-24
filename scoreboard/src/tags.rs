@@ -115,7 +115,9 @@ impl Reader {
         reads
     }
 
-    /// Scores both codes and the free decode on one line's softmax.
+    /// Scores both codes and the free decode on one line's softmax. The spelling must match
+    /// exactly: with the strip's 5-nat tolerance GEN was accepted on SEN, T1 on TL and VT on
+    /// VIT.
     fn side(&self, probs: &[f32], t: usize, a: &str, b: &str) -> TagRead {
         let c = self.model.classes.len();
         let score = |word: &str| {

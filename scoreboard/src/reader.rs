@@ -1,4 +1,4 @@
-//! The §3.3 pipeline: presence gate, chunked inference batches, accept rules, assembly.
+//! The table pipeline: presence gate, chunked inference batches, accept rules, assembly.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,27 +13,28 @@ use crate::schema::{Context, PlayerOut, Scoreboard, TeamOut};
 use crate::tensor::{Batch, Crop, timesteps};
 use crate::{Error, dlog};
 
-/// Acceptance thresholds from §3.3.
+/// Acceptance thresholds in nats, set on ONNX Runtime's scores. rten's differ by at most
+/// 0.0005 nats over 2,733 frames.
 const TAG_MARGIN: f64 = 6.0;
 const TAG_PER_CHAR: f64 = -3.0;
 const ROUND_MARGIN: f64 = 3.0;
 const NAME_MARGIN: f64 = 8.0;
 const NAME_PER_CHAR: f64 = -3.0;
 const CELL_MARGIN: f64 = 4.0;
+/// An empty cell scores -2.9 for its best number.
 const CELL_SCORE: f64 = -1.5;
 
 /// The round header's text before the number.
 const ROUND_PREFIX: &str = "ROUND ";
 
-/// Batch widths from §3.1; the actual width grows to a multiple of 8 when a crop resizes
-/// wider, so the 720p right-name crops (307 px) keep their full width.
+/// Batch widths; the actual width grows to a multiple of 8 when a crop resizes wider, so the
+/// 720p right-name crops (307 px) keep their full width.
 const NAMES_W: usize = 300;
 const CELLS_W: usize = 64;
 const HEADER_W: usize = 272;
 
-/// Samples per run, which caps activation memory (§3.1). Samples in a batch are
-/// independent, so the chunk size does not change results. Every chunk keeps the group's
-/// padded width.
+/// Samples per run, which caps activation memory. Samples in a batch are independent, so
+/// the chunk size does not change results. Every chunk keeps the group's padded width.
 const HEADER_CHUNK: usize = 1;
 const NAMES_CHUNK: usize = 1;
 const CELLS_CHUNK: usize = 2;
@@ -112,7 +113,8 @@ impl Reader {
             format_score_decision("score_right", &right_score),
         );
 
-        // With both scores read, the round is one of two candidates.
+        // At 720p `ROUND 6` beats `ROUND 8` by under 2 nats, so the two scores, when both
+        // are read, narrow the choice to two.
         let round_lexicon: Vec<String> = match (left_score.value, right_score.value) {
             (Some(l), Some(r)) => {
                 let s = l + r;
