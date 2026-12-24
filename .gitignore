@@ -11,6 +11,7 @@
 .env
 
 # Test images from scripts/fetch-testdata.sh
+/testdata/.fetched
 /testdata/frames/
 /testdata/teamplates/
 /scoreboard/testdata/*.png

@@ -582,10 +582,12 @@ fn test_config_from_env() {
     // The process environment wins over .env.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = ENV_LOCK.lock().unwrap();
+    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::set_var("BACKEND_SOCKET", "/run/override.sock");
     }
     let config = Config::from_env();
+    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::remove_var("BACKEND_SOCKET");
     }

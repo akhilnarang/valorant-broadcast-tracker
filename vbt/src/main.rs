@@ -1,10 +1,18 @@
 //! The `vbt` binary: CLI, wiring and signals. One process runs the stream decode,
 //! the tracker state machine, Riot polling, the backend context and publishing.
 
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
 use std::io::IsTerminal as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Parser;
 
@@ -186,11 +194,11 @@ fn run(args: Args) -> Result<(), Exit> {
     let mut context_source: Option<Arc<ContextSource>> = None;
     let map_order: Option<Box<dyn MapOrder + Send>> = if replay {
         args.map_order.as_ref().map(|order| {
-            let names = order.split(',').map(|name| name.to_string()).collect();
+            let names = order.split(',').map(ToString::to_string).collect();
             Box::new(StaticMapOrder::new(names)) as Box<dyn MapOrder + Send>
         })
     } else if config.context_enabled() {
-        let source = Arc::new(ContextSource::new(pusher.clone()));
+        let source = Arc::new(ContextSource::new(pusher));
         context_source = Some(source.clone());
         Some(Box::new(source) as Box<dyn MapOrder + Send>)
     } else {
@@ -219,7 +227,7 @@ fn run(args: Args) -> Result<(), Exit> {
         tracing::warn!("built without the scoreboard feature: no team tags, no mid-map joins");
     }
     if let Some(teams) = &args.teams {
-        tracker.expected_teams = teams.split(',').map(|code| code.to_string()).collect();
+        tracker.expected_teams = teams.split(',').map(ToString::to_string).collect();
     }
 
     #[cfg(feature = "scoreboard")]
@@ -268,7 +276,7 @@ fn run(args: Args) -> Result<(), Exit> {
     let sources: Vec<String> = if args.source.is_empty() {
         stream::DEFAULT_SOURCES
             .iter()
-            .map(|url| url.to_string())
+            .map(ToString::to_string)
             .collect()
     } else {
         args.source.clone()
@@ -294,7 +302,6 @@ fn run(args: Args) -> Result<(), Exit> {
         load(&mut tracker).map_err(Exit::failed)?;
     }
     let file = args.file;
-    let lifecycle_sink = event_sink.clone();
     let frame_cancel = cancel.clone();
     let frame_runtime = runtime.handle().clone();
     let handle = std::thread::Builder::new()
@@ -305,7 +312,7 @@ fn run(args: Args) -> Result<(), Exit> {
                     .map_err(|e| format!("replay failed: {e}"))
             } else {
                 let mut lifecycle = move |kind: &str, url: &str, second: i64| {
-                    if let Some(sink) = &lifecycle_sink
+                    if let Some(sink) = &event_sink
                         && let Ok(mut sink) = sink.lock()
                     {
                         sink.lifecycle(kind, url, second);
@@ -327,7 +334,10 @@ fn run(args: Args) -> Result<(), Exit> {
 
     let frames = handle.thread().clone();
     if !replay {
-        riot_state.lock().unwrap_or_else(|e| e.into_inner()).frames = Some(frames.clone());
+        riot_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frames = Some(frames.clone());
         let base = args.riot_base.as_deref().unwrap_or(vbt::riot::API);
         let poller =
             Poller::with_base_url(base, riot_state).map_err(|e| Exit::failed(e.to_string()))?;

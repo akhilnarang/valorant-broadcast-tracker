@@ -251,7 +251,7 @@ async fn resolve(source: &str) -> io::Result<Found> {
         ("videoPlaybackAccessToken", path, ["nauthsig", "nauth"])
     };
     let client = client(headers)?;
-    let api = |address: &str| std::env::var(API_VARIABLE).unwrap_or(address.to_string());
+    let api = |address: &str| std::env::var(API_VARIABLE).unwrap_or_else(|_| address.to_string());
 
     let request = client
         .post(format!("{}/gql", api(TOKEN_API)))
@@ -545,7 +545,7 @@ impl Playlist {
                 "#EXT-X-MAP" => {
                     let attributes = attributes(value);
                     playlist.unsupported |= attributes.contains_key("BYTERANGE");
-                    map = attributes.get("URI").map(|uri| uri.to_string());
+                    map = attributes.get("URI").map(ToString::to_string);
                 }
                 "#EXT-X-KEY" => playlist.unsupported |= !value.contains("METHOD=NONE"),
                 "#EXT-X-PROGRAM-DATE-TIME" => date = OffsetDateTime::parse(value, &Rfc3339).ok(),

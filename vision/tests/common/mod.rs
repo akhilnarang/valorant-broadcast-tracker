@@ -1,5 +1,4 @@
 //! Shared helpers for the vision integration tests.
-#![allow(dead_code)] // each test binary uses a different subset
 
 use std::path::{Path, PathBuf};
 

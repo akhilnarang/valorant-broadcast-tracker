@@ -1,7 +1,7 @@
 //! The recognition model, shared by every reader, and its class list.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rten::{ModelOptions, RunOptions, ThreadPool, op_registry};
 use rten_tensor::prelude::*;
@@ -29,7 +29,7 @@ pub(crate) struct Model {
 impl Model {
     /// The process's model, loaded to run on `threads` threads if no reader holds it.
     pub fn shared(threads: usize) -> Result<Arc<Model>, Error> {
-        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(model) = shared.upgrade() {
             return Ok(model);
         }
@@ -71,7 +71,7 @@ impl Model {
             classes,
             index,
         };
-        let (_, _, model_classes) = model.run(1, 64, &[0f32; 3 * TENSOR_H * 64])?;
+        let (_, _, model_classes) = model.run(1, 64, &vec![0f32; 3 * TENSOR_H * 64])?;
         if model_classes != model.classes.len() {
             return Err(Error::Model(format!(
                 "model outputs {model_classes} classes, metadata lists {}",

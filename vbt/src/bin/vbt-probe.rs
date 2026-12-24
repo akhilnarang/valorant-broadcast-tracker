@@ -5,6 +5,14 @@
 //! With the `scoreboard` feature on, the `strip` field is the production read: the
 //! CTC lexicon read over the template reader, not the template read alone.
 
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -35,20 +43,20 @@ struct Args {
 
 fn main() {
     let args = Args::parse();
-    if let Err(message) = run(args) {
+    if let Err(message) = run(&args) {
         eprintln!("vbt-probe: {message}");
         std::process::exit(1);
     }
 }
 
-fn run(args: Args) -> Result<(), String> {
+fn run(args: &Args) -> Result<(), String> {
     let templates = Templates::load_embedded().map_err(|e| e.to_string())?;
     let recognizer = vbt::tracker_recognizer(Recognizer::new().map_err(|e| e.to_string())?, 1);
     let tags = vbt::tag_reader(1);
     let codes: Option<Vec<String>> = args
         .teams
         .as_ref()
-        .map(|teams| teams.split(',').map(|code| code.to_string()).collect());
+        .map(|teams| teams.split(',').map(ToString::to_string).collect());
 
     if let Some(dir) = &args.rgb {
         let mut frames: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
