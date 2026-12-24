@@ -24,11 +24,13 @@ for tool in "$STREAMLINK_BIN" "$FFMPEG_BIN"; do
     exit 1
   fi
 done
-# Without it vbt stays up but gets no frames.
-if ! ffmpeg -hide_banner -filters | grep -qw select; then
-  echo "launch: $FFMPEG_BIN lacks the select filter; build it again (see deploy/README.md)" >&2
-  exit 1
-fi
+# Without them vbt stays up but gets no frames.
+for filter in select copy; do
+  if ! ffmpeg -hide_banner -filters | grep -qw "$filter"; then
+    echo "launch: $FFMPEG_BIN lacks the $filter filter; build it again (see deploy/README.md)" >&2
+    exit 1
+  fi
+done
 
 # Freed frame-sized buffers go back to the system instead of staying in the heap, and the
 # model library's own thread pool, which vbt does not use, gets one thread instead of one

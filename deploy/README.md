@@ -25,7 +25,8 @@ are learned again from the next frames the OCR reads.
 ## Pinned tools
 
 vbt runs `streamlink` and `ffmpeg` from `PATH`. The launch scripts set `PATH` to the two
-pinned binaries and exit if either one resolves anywhere else or if ffmpeg has no `select` filter:
+pinned binaries and exit if either one resolves anywhere else or if ffmpeg lacks the `select` or
+`copy` filter:
 
 - `~/vbt/tools/bin/streamlink`: streamlink 8.6.2 in a venv. 8.6.2 fixes
   GHSA-j7pf-m7gx-jr33 (local file read via `file://` in DASH `Location` tags), so do not
@@ -39,10 +40,10 @@ vbt finds and reads a Twitch stream itself, but streamlink is still required. It
 channel when vbt's own requests to Twitch fail, it resolves every source that is not Twitch, and it
 reads the streams vbt cannot, such as encrypted ones.
 
-Without a live match vbt runs alone, in 6 MB of RSS before the first match and 14 MB after one.
-While it reads a 720p30 stream, vbt takes about 18 MB and ffmpeg 28 MB, and connecting takes no
-more. When streamlink has to resolve the source, that adds just under 30 MB for a few seconds. A
-stream it has to read keeps it running, at about 60 MB.
+Without a live match vbt runs alone, in 6 MB of RSS before the first match and 11 MB after one.
+While it reads a 720p30 stream, vbt takes about 15 MB, 18 MB at its peak, and ffmpeg 26 to 29 MB.
+When streamlink has to resolve the source, that adds just under 30 MB for a few seconds. A stream it
+has to read keeps it running, at about 60 MB.
 
 If `vbt.log` says `resolving with streamlink instead` on every connection, Twitch no longer
 accepts vbt's own requests, and the constants at the top of `vbt/src/hls.rs` need an update. Scores
@@ -80,7 +81,7 @@ Build ffmpeg in its unpacked 7.0.2 source. That needs `gcc`, `make` and `nasm`:
 ./configure --disable-everything --disable-autodetect --disable-network --disable-doc \
   --disable-ffplay --disable-ffprobe --extra-ldflags=-static \
   --enable-protocol=pipe,file --enable-demuxer=mpegts,mov --enable-parser=h264 \
-  --enable-decoder=h264 --enable-filter=fps,scale,format,untile,select \
+  --enable-decoder=h264 --enable-filter=fps,scale,format,untile,select,copy \
   --enable-encoder=rawvideo --enable-muxer=rawvideo
 make -j4 ffmpeg && cp ffmpeg ~/vbt/ffmpeg
 ```
@@ -107,7 +108,7 @@ systemctl --user show vbt.service -p NRestarts   # expect 0
 
 If the `configure` line under [First install](#first-install) is not the one `~/vbt/ffmpeg` was built
 with, build ffmpeg again and copy it before the restart. vbt gets no frames from an ffmpeg without the
-`select` filter, so the launch script exits then: `NRestarts` rises, and the reason is in
+`select` or `copy` filter, so the launch script exits then: `NRestarts` rises, and the reason is in
 `journalctl --user -u vbt.service`.
 
 Before a release that changes what vbt reads, run the new build next to the live writer during a

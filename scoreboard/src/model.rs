@@ -1,6 +1,8 @@
 //! The recognition model, shared by every reader, and its class list.
 
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt as _;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rten::{ModelOptions, RunOptions, ThreadPool, op_registry};
@@ -62,7 +64,7 @@ impl Model {
             Transpose,
             Unsqueeze
         ))
-        .load_static_slice(MODEL_BYTES)?;
+        .load(embedded().unwrap_or_else(|| MODEL_BYTES.to_vec()))?;
         let (classes, index) = classes(&graph)?;
         let model = Model {
             graph,
@@ -94,6 +96,30 @@ impl Model {
         let [_, t, c] = probs.shape();
         Ok((probs.into_data(), t, c))
     }
+}
+
+/// Reads the embedded model from the executable's file. The library copies the weights out of
+/// what it loads, and the pages of [`MODEL_BYTES`], once read in place, would stay in memory
+/// next to that copy for the rest of the run. `/proc/self/exe` opens the file that runs, also
+/// after an upgrade put another in its place.
+fn embedded() -> Option<Vec<u8>> {
+    let address = MODEL_BYTES.as_ptr().addr();
+    let number = |field| usize::from_str_radix(field, 16).ok();
+    // Each line starts with `from-to permissions offset`.
+    let maps = fs::read_to_string("/proc/self/maps").ok()?;
+    let offset = maps.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let (from, to) = fields.next()?.split_once('-')?;
+        let inside = address.checked_sub(number(from)?)?;
+        (address < number(to)?).then_some(inside + number(fields.nth(1)?)?)
+    })?;
+    let mut bytes = vec![0; MODEL_BYTES.len()];
+    let file = File::open("/proc/self/exe").ok()?;
+    file.read_exact_at(&mut bytes, offset as u64).ok()?;
+    // Both ends match only at the right offset, and comparing the rest would read it in place.
+    (bytes.first_chunk::<4096>() == MODEL_BYTES.first_chunk()
+        && bytes.last_chunk::<4096>() == MODEL_BYTES.last_chunk())
+    .then_some(bytes)
 }
 
 /// The classes blank, the model's `character` dict in order, then space, plus the
