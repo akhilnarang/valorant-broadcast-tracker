@@ -115,11 +115,11 @@ impl Frame {
             .collect()
     }
 
-    /// The frame's luma as a 0/255 mask of the pixels brighter than `threshold`.
+    /// The frame's luma as a mask with ones for the pixels brighter than `threshold`.
     pub fn bright_mask(&self, threshold: i64) -> Vec<u8> {
         let gray = self.gray();
         gray.iter()
-            .map(|v| if *v as i64 > threshold { 255 } else { 0 })
+            .map(|v| u8::from(*v as i64 > threshold))
             .collect()
     }
 }
@@ -201,6 +201,6 @@ mod tests {
         frame.pix[6] = 151;
         frame.pix[7] = 151;
         frame.pix[8] = 151;
-        assert_eq!(frame.bright_mask(150), vec![0, 255, 255]);
+        assert_eq!(frame.bright_mask(150), vec![0, 1, 1]);
     }
 }

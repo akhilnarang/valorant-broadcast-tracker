@@ -20,3 +20,20 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Debug info doubles the build time and size of the dependencies.
+[profile.dev.package."*"]
+debug = false
+
+# The tests decode images, match templates and run the model.
+[profile.dev.package]
+vbt-vision = { opt-level = 2 }
+fdeflate = { opt-level = 2 }
+png = { opt-level = 2 }
+zune-jpeg = { opt-level = 2 }
+rten = { opt-level = 2 }
+rten-base = { opt-level = 2 }
+rten-gemm = { opt-level = 2 }
+rten-simd = { opt-level = 2 }
+rten-tensor = { opt-level = 2 }
+rten-vecmath = { opt-level = 2 }

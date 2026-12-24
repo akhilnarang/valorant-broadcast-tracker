@@ -10,7 +10,7 @@ use another one.
 | binary | `~/vbt/vbt` |
 | launch scripts | `~/vbt/launch-primary.sh` (live writer), `~/vbt/launch.sh` (shadow) |
 | streamlink | `~/vbt/tools/` (a Python venv) |
-| ffmpeg | `~/vbt/ffmpeg` (a static build) |
+| ffmpeg | `~/vbt/ffmpeg` (a static build of only what vbt uses) |
 | runtime state | `~/vbt/data/` |
 
 `data/` holds `video-token` (written by each live start, mode 600), `video-token.lock`
@@ -25,12 +25,38 @@ are learned again from the next frames the OCR reads.
 ## Pinned tools
 
 vbt runs `streamlink` and `ffmpeg` from `PATH`. The launch scripts set `PATH` to the two
-pinned binaries and exit if either one resolves anywhere else:
+pinned binaries and exit if either one resolves anywhere else or if ffmpeg has no `select` filter:
 
 - `~/vbt/tools/bin/streamlink`: streamlink 8.6.2 in a venv. 8.6.2 fixes
   GHSA-j7pf-m7gx-jr33 (local file read via `file://` in DASH `Location` tags), so do not
   use 8.6.1 or older.
-- `~/vbt/ffmpeg`: a static ffmpeg build (7.0.2 is tested).
+- `~/vbt/ffmpeg`: ffmpeg 7.0.2, built with only what vbt uses (see [First install](#first-install)).
+  It takes about 12 MB of RSS less than a full static build, which works as well, at the same speed.
+  It decodes only H.264 in MPEG-TS or MP4, which is what Twitch and YouTube send live. streamlink
+  needs a full build to join separate video and audio streams, which live streams do not have.
+
+vbt finds and reads a Twitch stream itself, but streamlink is still required. It resolves the
+channel when vbt's own requests to Twitch fail, it resolves every source that is not Twitch, and it
+reads the streams vbt cannot, such as encrypted ones.
+
+Without a live match vbt runs alone, in 6 MB of RSS before the first match and 14 MB after one.
+While it reads a 720p30 stream, vbt takes about 18 MB and ffmpeg 28 MB, and connecting takes no
+more. When streamlink has to resolve the source, that adds just under 30 MB for a few seconds. A
+stream it has to read keeps it running, at about 60 MB.
+
+If `vbt.log` says `resolving with streamlink instead` on every connection, Twitch no longer
+accepts vbt's own requests, and their constants need an update (see
+[Reading the stream](../docs/architecture.md#reading-the-stream)). Scores still arrive meanwhile.
+
+The scripts also set two glibc malloc variables, which all three programs read.
+`MALLOC_MMAP_THRESHOLD_=131072` returns every freed buffer above 128 KiB to the system: glibc
+otherwise raises that limit to the size of a video frame and keeps them. vbt always sets it for
+ffmpeg, which saves 7 MB there. `MALLOC_ARENA_MAX=1` keeps the threads on one heap. In the
+scripts the two save about 1 MB in vbt and 1 MB more in ffmpeg.
+
+`RTEN_NUM_THREADS=1` is for `rten`, the library that runs the recognition model. vbt gives it a
+thread pool of its own (`--scoreboard-threads`, default 1), but it also starts one with a thread
+per physical core that stays idle. The variable makes that one thread.
 
 Create `tools/` once. The venv's scripts have absolute shebangs, so moving or recreating
 the directory breaks them. Upgrade streamlink in place and restart the unit.
@@ -41,10 +67,20 @@ the directory breaks them. Upgrade streamlink in place and restart the unit.
 mkdir -p ~/vbt ~/.config/systemd/user
 cd ~/vbt && uv venv --python 3.11 tools
 uv pip install --python tools/bin/python "streamlink==8.6.2"
-cp /path/to/static/ffmpeg ~/vbt/ffmpeg
 cp deploy/vbt.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable vbt.service
+```
+
+Build ffmpeg in its unpacked 7.0.2 source. That needs `gcc`, `make` and `nasm`:
+
+```sh
+./configure --disable-everything --disable-autodetect --disable-network --disable-doc \
+  --disable-ffplay --disable-ffprobe --extra-ldflags=-static \
+  --enable-protocol=pipe,file --enable-demuxer=mpegts,mov --enable-parser=h264 \
+  --enable-decoder=h264 --enable-filter=fps,scale,format,untile,select \
+  --enable-encoder=rawvideo --enable-muxer=rawvideo
+make -j4 ffmpeg && cp ffmpeg ~/vbt/ffmpeg
 ```
 
 Set `BACKEND_SOCKET` in `vbt.service` to the backend's Unix socket. `launch-primary.sh`
@@ -56,14 +92,20 @@ Build in a checkout of this repository, then copy into the install directory:
 
 ```sh
 git pull
-cargo build --release -p vbt
+cargo build --release -p vbt --bin vbt
 
 install -m 755 target/release/vbt ~/vbt/vbt
 cp deploy/launch-primary.sh deploy/launch.sh ~/vbt/ && chmod 755 ~/vbt/launch-*.sh
 
 systemctl --user restart vbt.service
+sleep 20
 systemctl --user show vbt.service -p NRestarts   # expect 0
 ```
+
+If the `configure` line under [First install](#first-install) is not the one `~/vbt/ffmpeg` was built
+with, build ffmpeg again and copy it before the restart. vbt gets no frames from an ffmpeg without the
+`select` filter, so the launch script exits then: `NRestarts` rises, and the reason is in
+`journalctl --user -u vbt.service`.
 
 A release does not touch `tools/` or `data/`. No previous binary is kept: to roll back,
 check out the revision you want and repeat the release steps.

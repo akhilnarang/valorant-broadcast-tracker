@@ -25,8 +25,8 @@ When in doubt, it goes quiet. If it can't read the score, it publishes `status: 
                  ┌──────────────────────────── Riot esports API (poll every 30 s)
                  │                               live match, teams, sides per map, game states, maps won
                  ▼
-streamlink ──► ffmpeg ──► 1 fps 1280x720 RGB ──► tracker ──► PUT /api/v1/video/score ──► val-esports-backend
-(Twitch HLS)   (decode, scale)                   (per frame)   (HTTP over a Unix socket)
+HLS reader ──► ffmpeg ──► 1 fps 1280x720 RGB ──► tracker ──► PUT /api/v1/video/score ──► val-esports-backend
+               (decode, scale)                   (per frame)   (HTTP over a Unix socket)
 ```
 
 The runner tries Twitch first and then YouTube, unless `--source` gives other stream URLs.
@@ -34,6 +34,8 @@ The runner tries Twitch first and then YouTube, unless `--source` gives other st
 | Component | Module | Responsibility |
 |---|---|---|
 | Runner | `vbt/src/main.rs`, `vbt/src/stream.rs` | Opens the stream only while Riot lists a live match, feeds frames, reconnects when the stream ends. |
+| HLS reader | `vbt/src/hls.rs` | Finds the stream, reads it and feeds it to ffmpeg, without Twitch's stitched ads. |
+| Thinning | `vbt/src/thin.rs` | Drops the parts of a stream that the 1 fps decode does not need before ffmpeg gets them. |
 | Readers | `vision/src/` | Stateless image functions: crop regions, classify the scene, read a score by template matching, classify digits, locate the strip's `CURRENT:` anchor, match team tags against crops learned at runtime. |
 | Tracker | `vbt/src/tracker/` | The state machine: maps, scores, confirmation rules, hidden map ends, side corrections, publishing. It accepts an optional series map order: the video context when live, `--map-order` for a replay. |
 | Map order | `vbt/src/context.rs` | Fetches the video context (the series' ordered map names) for the live match. |
@@ -42,11 +44,167 @@ The runner tries Twitch first and then YouTube, unless `--source` gives other st
 | Ledger | `vbt/src/ledger.rs` | Writes the JSON-lines event ledger and the canonical output. |
 | Scoreboard and strip | `scoreboard/src/`, `vbt/src/scoreboard.rs` | Optional in-process readers over one ONNX model: the buy-phase table (CTC over a fixed lexicon), the strip's map name (CTC over the 13 map names, with the vision templates as its fallback) and the team tags (CTC over the match's two codes, which teaches the learned tag crops). |
 
+## Reading the stream
+
+On each connection to a Twitch channel (`https://www.twitch.tv/<name>`) or video (`.../videos/<id>`), vbt
+resolves the page to a media playlist with the requests streamlink makes: one for an access token, one for the
+list of renditions, and one to check that the chosen playlist can be read. That takes about 0.7 s. It
+wants `720p30,720p,720p60,best`, in that order and by streamlink's names, so a channel without a 30 fps rendition
+is read at 720p60 before anything larger: on the same footage 720p60 read the same scores as 1080p60 for under
+half the decode cost.
+
+When a request fails, Twitch refuses the token, the answer is not the expected one or all of it takes over 5 s,
+vbt logs `resolving with streamlink instead` with the reason, and `streamlink --json` resolves the page and exits.
+That takes 2 s or more and 58 MB. Other Twitch pages always go this way. When Twitch answers that the channel is
+not live, the connection fails at once, without streamlink. Sources that are not Twitch, such as YouTube, are
+always resolved by `streamlink --json`.
+
+The client id, the query's hash and the browser's name are constants in `vbt/src/hls.rs`, copied from
+streamlink's Twitch plugin. If Twitch stops accepting them, streamlink takes over on every connection until they
+are updated. `VBT_TWITCH_API` replaces the address of Twitch's API servers with that of a test server.
+
+The HLS reader then follows the playlist and writes the segments, thinned if they are MPEG-TS (see
+[below](#thinning)), to ffmpeg's input:
+
+- It starts three finished segments (6 s) behind live, so that the tracker reads the current score without
+  waiting for new video.
+- Twitch's segments last 2 s. The playlist is read again 50 ms before the next segment is due and then every
+  50 ms until the segment is listed. When the first of these reads finds the segment, it can have been listed for
+  a while, so the next first read is twice as early, up to at once. A new connection starts with that. The
+  interval grows to an eighth of the time that the segment is overdue, so a late one is asked for less often.
+  That is about two requests per segment and 60 a minute, against streamlink's 10 by default. A read that
+  fails is made again after 250 ms at the earliest.
+- On a low-latency channel the playlist also lists the segment Twitch is still receiving and the one after it
+  (`EXT-X-TWITCH-PREFETCH`). Both are read as they arrive. One that cannot be read at all is read again once
+  it is listed as finished.
+- Stitched ads are left out by the rules streamlink uses: a title containing `Amazon`, a date inside a
+  stitched-ad date range (which ends at its `END-DATE`, or else after its duration), or a prefetch segment
+  after a discontinuity. Two things differ. A segment listed without a date gets one counted on from the
+  segment before, which streamlink does only for prefetch segments. And a prefetch segment taken for an ad is
+  judged again at the next read, since the end of a break is a discontinuity too. No frames arrive during a
+  break, so one of 30 s or more counts as a stall.
+- A segment request that fails, or gets no data for 10 s, is tried three times in all, each time carrying on
+  where it broke off. Then the reader goes on with the next segment, and whatever it had written of this one
+  stays in the stream.
+- Some Twitch channels send fragmented MP4 instead of MPEG-TS. The header that the playlist names (`EXT-X-MAP`)
+  is written before the first segment and again when it changes. ffmpeg cannot go on past a fragment that is
+  cut short, so there a segment that breaks off for good ends the connection.
+- At most three segments wait to be read, and their data is only downloaded as ffmpeg takes it. When ffmpeg
+  falls behind, its full input pipe holds the download up. The reader then goes on with the oldest segment the
+  playlist still lists (it lists the last 30 s) and logs a gap.
+- The stream has ended at `EXT-X-ENDLIST`, or when the server answers but has listed no new segment for 18 s,
+  three of Twitch's target durations. Closing ffmpeg's input then ends the frames. While the server does not
+  answer, only the 30 s stall ends the connection, so the reader carries on after a shorter network outage.
+
+streamlink itself reads what is not HLS, is encrypted or lists byte ranges. It runs with
+`--hls-playlist-reload-time segment --twitch-low-latency` and stays resident, at about 60 MB. vbt copies its
+output to ffmpeg, thinned if it is H.264 in MPEG-TS.
+
+The age of a picture when its bytes reach ffmpeg, counted from the broadcast time in the playlist, is the
+largest part of the delay between a score change and its PUT. Means per connection, from 330 s and 75 s
+connections run side by side on live channels:
+
+| Channel | streamlink, default options | streamlink, the two options above | HLS reader |
+|---|---|---|---|
+| low latency (3 channels, 6 connections) | 3.2-4.6 s | under 0.5 s | under 0.5 s |
+| not low latency (3 channels, 10 connections) | 3.0-5.6 s, mean 4.4 s | 1.0-3.4 s, mean 2.1 s | 1.1-1.7 s, mean 1.4 s |
+
+Without low latency a segment is listed only when it is complete, so a picture waits 1 s on average for the
+rest of its segment. The rest is Twitch's delay in listing it (up to 0.8 s), the reader's in noticing (up to
+50 ms) and the download. With a replayed clip served as a local live stream, a score change was published
+after 6.5 s on average with streamlink's default options, and with the reader after 3.0 s, or 1.9 s with
+low latency. That includes the two reads a second apart that a score needs.
+
 ## Frames and time
 
-ffmpeg decodes the stream to 1 frame per second at 1280x720, RGB24, written as raw bytes. That is
-`1280 × 720 × 3 = 2,764,800` bytes per frame. The filter is
-`-vf fps=1,scale=1280:720:flags=fast_bilinear,format=rgb24 -f rawvideo`, and audio is dropped.
+ffmpeg decodes the stream to 1 frame per second at 1280x720, RGB24, and writes the 312 rows of each frame that
+some reader looks at (0-47, 144-191 and 504-719) as raw bytes: `1280 × 312 × 3 = 1,198,080` per frame. vbt
+leaves the other rows black. A region added outside those rows needs them passed on too, in `DECODE_VF` and
+`ROWS` in `vbt/src/stream.rs`. The filter is
+`-vf fps=1:start_time=0,scale=1280:720:flags=fast_bilinear,format=rgb24,untile=1x30,select='lt(mod(n,30),2)+between(mod(n,30),6,7)+gte(mod(n,30),21)' -f rawvideo`,
+and audio is dropped.
+
+The live stream, a replay and `vbt-probe` start the same decode (`spawn_decoder` in `vbt/src/stream.rs`),
+which also sets these options:
+
+- `-threads 1`, on the input and the output. ffmpeg otherwise threads by the cores it may use, which costs
+  memory and holds each frame back until the next one, a second later.
+- `start_time=0` in the filter, so that a stream that starts between keyframes still has a frame for each second
+  before the first one, whether it has audio or not. They show the first picture. By default ffmpeg has such
+  frames only when there is audio, and they show the first pick.
+- `untile=1x30` cuts each frame into strips of 24 rows, and `select` drops those that nothing reads. Handing
+  over whole frames cost the two processes about 1 ms of CPU more for each. ffmpeg also queues up to eight
+  filter outputs for its encoder, so when the tracker is slower than the decode (a replay of a 360p recording)
+  eight whole frames would wait there. `-fps_mode passthrough` keeps ffmpeg from dropping or repeating a strip.
+- `-reinit_filter 0`, so that a change of picture size in the stream does not start `fps` again from second 0.
+- `-thread_queue_size 1` on the output, so that one more strip at most waits behind the encoder. The default is
+  8.
+- `-analyzeduration 1000000 -probesize 1000000`, for piped input only: ffmpeg looks at 1 s or 1 MB of the stream
+  before its first frame. The default is 5 s, counted in pictures it gets, which a thinned stream takes longer to
+  reach, and room for 5 MB. A stream that passes unthinned needs its video to start that early too.
+- `MALLOC_MMAP_THRESHOLD_=131072` in ffmpeg's environment, so glibc returns freed frames to the system
+  instead of keeping them in its heaps.
+
+### Thinning
+
+`fps=1` picks the last picture before each half second of stream time and drops the rest, but ffmpeg has to
+decode every picture first. So vbt takes out of the transport stream what no pick needs. It passes on:
+
+- the reference pictures, except those between the last pick before a keyframe and that keyframe. Pictures
+  refer to earlier ones, but never back past a keyframe (an IDR picture);
+- the picks that are not reference pictures.
+
+Audio and metadata go too. No picture that is passed on refers to one that is not, so every frame is
+bit-identical to that of a full decode.
+
+ffmpeg reorders pictures and looks ahead, so it holds a picture back until it has four more that are shown later
+(`AFTER`), or two in a stream that shows its pictures in the order they come (`AFTER_IN_ORDER`). As soon as no
+earlier picture can follow a pick, vbt adds what is missing of these as stills: non-reference pictures of about 14
+bytes that skip every block, so they repeat the last reference picture. A still is timed at the half second. The
+frame after the pick would show it only if no real picture came in that second, so none is added then. Stills are
+written by the numbers in the stream's own parameter set. Decoded, they wait as whole pictures in front of ffmpeg's
+filter, which takes 2 to 4 MB more at 720p. At 1080p that would be up to 7 MB and save next to no CPU, so a stream
+of more than 720p gets none (`MOST_BLOCKS`), and neither does one with fields, scaling matrices or picture order
+type 1. There the next four pictures, or two, are passed on after a pick instead.
+
+On the 720p30 recordings of the VCT channel (a keyframe every 2 s, every second picture a non-reference) ffmpeg
+decodes 12 pictures per second and 3 stills out of 30. A channel without non-reference pictures only loses the
+pictures before a keyframe. With one every 2 s, the picks need the first 1.5 s after it, so at most a quarter of
+the pictures go.
+
+On a low-latency channel the video arrives in pieces smaller than a picture, and ffmpeg wakes up for every
+write. So the pictures between two picks are written in batches of 64 KB (`BATCH`), about 0.2 s of video. When a
+keyframe is due before the next pick, going by the interval between the last two, they are held until either
+comes.
+
+The output has its own timestamps, which start at one second and have no breaks. Irregular input is handled like
+this:
+
+- When the timestamps go back by more than 0.1 s, or ahead by more than 9 s (skipped ads), the next picture
+  follows the last one by the length of a picture. ffmpeg closes such a break in the same way, so the frames stay
+  identical. That length comes from the frame rate in the stream's sequence parameter set, as in ffmpeg, even
+  where it is wrong: the 720p recordings of the VCT channel declare 1000 pictures a second. After a break in a
+  stream that declares none, a frame can be the picture next to the one a full decode gives. ffmpeg itself waits
+  for a step of 10 s, so one between 9 and 10 s is closed only here. A wrap of the 33-bit timestamps is not a
+  break.
+- Where bytes are missing, reading goes on at the next packet, as in ffmpeg. The frames keep their number and
+  times. Those between a cut inside a group of pictures and the next keyframe can look different, because ffmpeg
+  fills the holes from whatever it decoded before, stills included. A stream that ends inside a picture can give
+  one more frame than a full decode.
+- A picture with a PTS before its DTS, or up to 30 s after it, keeps both. One further off (`MAX_DELAY`) is taken
+  to be shown when it is decoded, where ffmpeg would repeat the frame before it all that time.
+- A PES packet without a PTS keeps the times of the one before, where ffmpeg would work them out. Twitch gives
+  every picture a PTS.
+- Of several video streams the first is kept, where ffmpeg takes the largest.
+- An encoder can restart its picture numbers without a keyframe (memory management control operation 5). vbt does
+  not look for that, so a still right after it has a wrong number and frames can differ until the next keyframe.
+- Anything but H.264 with access unit delimiters in MPEG-TS passes unchanged, and so does a stream without video
+  in its first 64 KB or without a PTS on its first picture.
+
+A replay is thinned the same way when the file name ends in `.ts`. Other files, and `vbt-probe`, are decoded in
+full.
+
+### Seconds
 
 Every frame gets a `second`: the number of seconds since the tracker started. It goes up by one per frame,
 but it never falls behind the wall clock. After a stall the pipe still holds old frames, so the tracker
@@ -409,6 +567,13 @@ settled, on every 5-second read (the reads a join counts), and on a read that ju
 one round. It always reads both plates, so the frame can teach the crops. If the model cannot load, the
 tracker logs a warning and reads tags from the crops it already has.
 
+After 15 OCR reads in a row that name neither code (`TAG_REFUSALS`), the screen most likely shows other
+teams. The first two reasons then stop counting, so the OCR runs only on the 5-second and jump reads, until
+a read names a tag or the match changes. Joins count only the 5-second reads, so they are not delayed; the
+visual sides wait for the next one, and crops learned after such a run come from a later frame, which can
+change the confidences in later shadow rows. In replays with the right teams the longest such run that ended in
+a read was 8 frames, in a 360p source.
+
 ### Reading the strip name
 
 The strip at the top left of the broadcast says `CURRENT: <MAP>`. With the `scoreboard` build feature,
@@ -460,17 +625,15 @@ back the missing-template failure, because a template name that the model did no
 
 #### Startup and cost
 
-The strip reader's ORT session loads with the process, even when `--scoreboard-context` is not passed.
-Measured at the init boundary, the template recognizer alone costs 0.9 ms and 9.2 MiB peak RSS, and the
-strip session adds 23 ms and 26 MiB (median of 15 release runs). If the session or model cannot load, the
+The strip, tag and table readers share one loaded model. It loads even when `--scoreboard-context` is not
+passed, takes about 5 ms of CPU and adds 8 to 10 MB of RSS, activations included. If it cannot load, the
 tracker logs a warning and falls back to the template reader alone instead of exiting.
 
-A strip read costs 5.7 ms p50 and 6.8 ms p95 at two threads, and 6.7 ms and 7.3 ms at one thread (release
-build, 12th-gen i5, covering the anchor, the fallback and the model). The tracker calls it at most twice
-per 5 s, so the 1 fps budget is not affected. Peak RSS for the same replay is 186.7 MB against the
-template reader's 186.8 MB (one thread; ffmpeg and the frame buffers dominate it). With the scoreboard
-table reader also loaded it is 194.4 MB against 191.7 MB. The second session shares the ORT runtime and
-the 2.2 MB model mapping.
+A live tracker loads the model and the digit templates with a stream's first frame, and drops them when the
+stream is closed. They are most of the memory it needs without one.
+
+A strip read costs about 6 ms of CPU (release build, one core of a 2.1 GHz Xeon, covering the anchor, the
+fallback and the model). The tracker calls it at most twice per 5 s, so the 1 fps budget is not affected.
 
 #### The template reader
 
@@ -1043,8 +1206,8 @@ sides.
 
 | Situation | Behaviour |
 |---|---|
-| Stream ends or stalls | A stall is 30 s without a frame. A stall, or an end while Riot still lists the match live, counts as a failure of that source. Kill both processes, wait 10 s, reconnect. Three failures in a row bench the source for 120 s and the next source is tried. The active run is kept across reconnects. |
-| No match live on Riot | Don't open the stream; check again every 30 s. |
+| Stream ends or stalls | A stall is 30 s without a frame. A stall, or an end while Riot still lists the match live, counts as a failure of that source. Stop the HLS reader, kill ffmpeg and any streamlink, wait 10 s, reconnect. Three failures in a row bench the source for 120 s and the next source is tried. The active run is kept across reconnects. |
+| No match live on Riot | Don't open the stream; wait for a poll that lists one. |
 | Riot API fails | Keep the last known details; log and retry on the next poll. |
 | Backend unreachable or rejects | Log; retry with the next heartbeat. |
 | Score unreadable for 90 s | Publish `error`. |
@@ -1056,22 +1219,25 @@ sides.
 
 The score path uses no OCR model. It runs scene classification, the template readers, and one 10-class
 logistic-regression forward pass per score glyph. With the default `scoreboard` feature, the strip name is
-read by a small CTC model (5.7 ms p50, at most twice per 5 s).
+read by a small CTC model (about 6 ms, at most twice per 5 s).
 
 Replaying the 38-minute Abyss clip at 1 fps on a 16-core x86_64 machine, the equivalent classifier stack
 measured 47 s wall time and 468 s CPU time at 203 MB peak RSS, including the ffmpeg decode.
 
-In steady state a frame costs about 2 ms CPU. Scene detection and template reads take about 2 ms, and a
-forced classifier check of both plates takes about 2.5 ms. The learned tag crops add about 0.3 ms with
-23 codes' crops learned at the frame height, since every learned code is a rival for the margin; the
-cost grows with the store. A
-two-tag OCR read took 13.4 ms on the raw crops, 19.4 ms with the 1.3 stretch and 26.7 ms with the 1.8
-stretch on the deploy host; it runs only on the frames listed in "Reading the team tags". In a build without the `scoreboard` feature,
-the template map-strip read takes about 13 ms, and it runs only on the scheduled 5-second reads that are
-starting or joining a map.
+In steady state a frame costs about 2 ms CPU. Scene detection and template reads take about 1 ms, the pause
+templates, which slide over every frame, take about 0.5 ms, and a forced classifier check of both plates takes
+about 2.5 ms. The learned tag crops add about 0.3 ms with 23 codes' crops learned at the frame height, since
+every learned code is a rival for the margin; the cost grows with the store. A two-tag OCR read takes about
+6 ms when it accepts the raw crops and about 30 ms when it needs both stretches (one core of a 2.1 GHz
+Xeon); it runs only on the frames listed in "Reading the team tags". When the screen shows other teams than
+the match's, that is one gameplay frame in five while no map runs, and up to 42 % of them in replays with a
+running map, whose jump reads add to it. When one of the two tags still reads, the bound of `TAG_REFUSALS` does
+not apply, and the OCR ran on up to 81 % of the gameplay frames (11 s of CPU in 20 minutes of video). In a build
+without the `scoreboard` feature, the template map-strip read takes under 1 ms, and it runs only on the
+scheduled 5-second reads that are starting or joining a map.
 
-The optional in-process scoreboard adds the embedded ONNX model, with a session and activations of about
-20 MB. It is documented separately in [scoreboard-native.md](scoreboard-native.md).
+The optional in-process scoreboard runs the same model over the whole table, which takes about 105 ms on
+that Xeon. It is documented separately in [scoreboard-native.md](scoreboard-native.md).
 
 ## Implementation exactness notes
 
@@ -1080,7 +1246,8 @@ text detection. But small numerical differences move confidences near the bars, 
 match exactly:
 
 - Normalization: glyph and template vectors are zero-mean unit vectors (the mean-subtracted vector divided
-  by its own L2 norm). The 0.65 confidence bar assumes unit vectors.
+  by its own L2 norm). The 0.65 confidence bar assumes unit vectors. The code computes the same
+  correlation from exact integer pixel sums, without building the vectors.
 - Autocontrast: map the histogram's lowest and highest used levels to 0 and 255 with a lookup table, not a
   percentile stretch.
 - Otsu: scan levels in order and keep the first maximum. Ink is strictly above the threshold. Other Otsu

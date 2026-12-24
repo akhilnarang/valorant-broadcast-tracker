@@ -3,9 +3,11 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use common::*;
-use vbt::tracker::{MapRun, Pause, Score, ScoreMap, Sides, Status, TagReader, Team};
+use vbt::tracker::{MapRun, Pause, Score, ScoreMap, Sides, Status, TAG_REFUSALS, TagReader, Team};
 use vbt_vision::frame::Frame;
 use vbt_vision::learned::{Crops, KEEP};
 use vbt_vision::recognizer::PauseRead;
@@ -355,6 +357,47 @@ impl TagReader for OnceTags {
         }
         ["TL".to_string(), "G2".to_string()]
     }
+}
+
+/// A tag OCR that counts its calls and refuses both tags until its 25th.
+#[derive(Clone, Default)]
+struct LateTags(Arc<AtomicI64>);
+
+impl TagReader for LateTags {
+    fn read(&self, _: &Frame, _: [&str; 2]) -> [String; 2] {
+        if self.0.fetch_add(1, Ordering::Relaxed) < 24 {
+            return Default::default();
+        }
+        ["TL".to_string(), "G2".to_string()]
+    }
+}
+
+// While the screen shows other teams the OCR must not run on every frame, and the match's
+// own tags must still be read, and their crops learned, once they appear.
+#[test]
+fn test_refused_tags_wait_for_the_scheduled_read() {
+    let (mut tracker, _) = test_tracker();
+    tracker.shadow = true;
+    tracker.expected_teams = vec!["TL".into(), "G2".into()];
+    tracker.plates = Some(Crops::open(None).unwrap());
+    let tags = LateTags::default();
+    tracker.tag_reader = Some(Box::new(tags.clone()));
+    let events = capture(&mut tracker);
+
+    let frame = load_teamplate_frame("abyss-start.png");
+    for second in 1..=66 {
+        tracker.step(second, &frame);
+    }
+    // Every frame up to 15, then 20 to 65; the crops learned at 65 read 66.
+    assert_eq!(tags.0.load(Ordering::Relaxed), TAG_REFUSALS + 10);
+    let read: Vec<i64> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == "frame_observation" && event.plate_ok)
+        .map(|event| event.second)
+        .collect();
+    assert_eq!(read, [65, 66]);
 }
 
 // Shadow must retain video identity when Riot starts reversed, emit accepted/final

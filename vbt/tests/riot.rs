@@ -316,6 +316,7 @@ async fn test_poll_finds_only_live_matches() {
         live_now: true,
         match_id: "B".to_string(),
         event: Some(Default::default()),
+        frames: None,
     }));
     let riot = LiveRiot::from_state(state.clone());
     assert!(test_poller(&base, &state).poll().await.is_err());
@@ -388,34 +389,27 @@ async fn test_failed_poll_keeps_last_details() {
     );
 }
 
-// The background loop polls at once, keeps going after failed polls, and returns
-// on cancellation.
+// The background loop polls at once, not after the first interval, and a live match wakes the
+// frame thread: the stream waits for it.
 #[tokio::test]
-async fn test_start_polls_and_stop_returns() {
-    let polled = Arc::new(AtomicUsize::new(0));
-    let counter = polled.clone();
+async fn test_start_polls_at_once() {
     let base = start_server(
         Arc::new(Recorded::default()),
-        Arc::new(move |_path, _query| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            (500, "boom".to_string())
-        }),
+        Arc::new(|_path, _query| (200, LIVE_BODY.to_string())),
     );
-    let state = Arc::new(Mutex::new(RiotState::default()));
+    let frames = std::thread::spawn(std::thread::park);
+    let state = Arc::new(Mutex::new(RiotState {
+        frames: Some(frames.thread().clone()),
+        ..RiotState::default()
+    }));
     let poller = test_poller(&base, &state);
-    let cancel: vbt::cancel::CancellationFlag = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn(poller.run(cancel.clone()));
+    tokio::spawn(poller.run());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while polled.load(Ordering::SeqCst) == 0 {
+    while !frames.is_finished() {
         assert!(
             std::time::Instant::now() < deadline,
-            "poller made no request"
+            "a live match did not wake the frame thread"
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    cancel.store(true, Ordering::SeqCst);
-    tokio::time::timeout(std::time::Duration::from_secs(5), task)
-        .await
-        .expect("run did not return")
-        .expect("task panicked");
 }

@@ -10,7 +10,7 @@
 
 pub mod ctc;
 pub mod geometry;
-pub mod model;
+mod model;
 pub mod reader;
 pub mod schema;
 pub mod strip;
@@ -30,8 +30,8 @@ pub const MODEL_BYTES: &[u8] =
 /// Library error type. The CLI boundary converts these to `Box<dyn Error>`.
 #[derive(Debug)]
 pub enum Error {
-    /// An ONNX Runtime failure (session, tensor, or inference).
-    Ort(String),
+    /// An inference runtime failure (model load or run).
+    Runtime(String),
     /// An image decode failure.
     Image(image::ImageError),
     /// An I/O failure on the frame or context streams.
@@ -49,7 +49,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Ort(e) => write!(f, "vbt-scoreboard: onnxruntime: {e}"),
+            Error::Runtime(e) => write!(f, "vbt-scoreboard: rten: {e}"),
             Error::Image(e) => write!(f, "vbt-scoreboard: image: {e}"),
             Error::Io(e) => write!(f, "vbt-scoreboard: io: {e}"),
             Error::Json(e) => write!(f, "vbt-scoreboard: json: {e}"),
@@ -88,9 +88,15 @@ impl From<vbt_vision::Error> for Error {
     }
 }
 
-impl<R> From<ort::Error<R>> for Error {
-    fn from(value: ort::Error<R>) -> Self {
-        Error::Ort(value.to_string())
+impl From<rten::LoadError> for Error {
+    fn from(value: rten::LoadError) -> Self {
+        Error::Runtime(value.to_string())
+    }
+}
+
+impl From<rten::RunError> for Error {
+    fn from(value: rten::RunError) -> Self {
+        Error::Runtime(value.to_string())
     }
 }
 

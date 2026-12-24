@@ -16,15 +16,13 @@
 //! Geometry: the vision recognizer locates `CURRENT:`, and the name window starts
 //! [`vbt_vision::recognizer::NAME_GAP`] px after it, 12 rows tall, [`NAME_WINDOW`] wide.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-use ort::session::Session;
+use std::sync::Arc;
 
 use vbt_vision::frame::{Frame, Rect};
 use vbt_vision::recognizer::{Anchor, Recognizer};
 
 use crate::ctc;
+use crate::model::Model;
 use crate::tensor::{Crop, timesteps};
 use crate::{Error, dlog};
 
@@ -130,22 +128,16 @@ fn word_matches(word: &str, word_score: f64, name: &str, name_score: f64) -> boo
     letters(word) == letters(name) || (word_score - name_score).abs() <= FREE_TOLERANCE
 }
 
-/// The strip name reader: one recognition session and the map-name lexicon.
+/// The strip name reader: the recognition model and the map-name lexicon.
 pub struct Reader {
-    session: Mutex<Session>,
-    classes: Vec<char>,
-    index: HashMap<char, usize>,
+    model: Arc<Model>,
 }
 
 impl Reader {
     /// Loads the embedded model with `threads` intra-op threads.
     pub fn new(threads: usize) -> Result<Reader, Error> {
-        let mut session = crate::model::session(threads)?;
-        let (classes, index) = crate::model::classes(&mut session)?;
         Ok(Reader {
-            session: Mutex::new(session),
-            classes,
-            index,
+            model: Model::shared(threads)?,
         })
     }
 
@@ -190,15 +182,15 @@ impl Reader {
             .collect();
         let best = ctc::best(
             &probs.0,
-            self.classes.len(),
+            self.model.classes.len(),
             probs.1,
-            &self.index,
+            &self.model.index,
             &candidates,
             true,
         )?;
         let free = self.free_word(&probs.0, probs.1);
-        let free_score = ctc::extension(&free, &self.index)
-            .map(|ext| ctc::score(&probs.0, self.classes.len(), probs.1, &ext))
+        let free_score = ctc::extension(&free, &self.model.index)
+            .map(|ext| ctc::score(&probs.0, self.model.classes.len(), probs.1, &ext))
             .unwrap_or(f64::NEG_INFINITY);
         let (upper, display) = MAP_NAMES[best.index];
         let per_char = best.score / upper.chars().count() as f64;
@@ -225,7 +217,7 @@ impl Reader {
         let mut previous = usize::MAX;
         let mut blanks = 0usize;
         for t in 0..t_used {
-            let row = &probs[t * self.classes.len()..][..self.classes.len()];
+            let row = &probs[t * self.model.classes.len()..][..self.model.classes.len()];
             let class = row
                 .iter()
                 .enumerate()
@@ -236,7 +228,7 @@ impl Reader {
                 blanks += 1;
                 continue;
             }
-            if self.classes[class] == ' ' {
+            if self.model.classes[class] == ' ' {
                 return word;
             }
             if class == previous && blanks == 0 {
@@ -245,7 +237,7 @@ impl Reader {
             if !word.is_empty() && blanks >= FREE_GAP {
                 return word;
             }
-            word.push(self.classes[class]);
+            word.push(self.model.classes[class]);
             previous = class;
             blanks = 0;
         }
@@ -273,11 +265,7 @@ impl Reader {
                 return None;
             }
         };
-        let mut session = self
-            .session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match crate::model::run(&mut session, 1, crop.width, &crop.data) {
+        match self.model.run(1, crop.width, &crop.data) {
             Ok((probs, t, _)) => Some((probs, t.min(timesteps(crop.width)))),
             Err(error) => {
                 dlog!("strip: name window inference failed: {error}");

@@ -1,13 +1,14 @@
 //! The score-plate classifier plus the `CURRENT:` map-strip and pause phrase readers.
 
 use std::collections::BTreeMap;
+use std::ops::{AddAssign, Mul, RangeInclusive};
 
 use serde::Deserialize;
 
 use crate::Error;
 use crate::frame::Frame;
 use crate::plates::{PlateReader, autocontrast};
-use crate::templates::{flatten, normalise};
+use crate::templates::deviation;
 
 /// The minimum correlation for finding the word CURRENT: on the strip.
 pub const ANCHOR_THRESHOLD: f64 = 0.75;
@@ -53,7 +54,7 @@ pub struct PausePhrase {
     #[serde(default)]
     pub rows: Vec<Vec<f64>>,
     #[serde(skip)]
-    norm: Vec<f64>,
+    template: Template,
 }
 
 /// One frame's read of a pause overlay phrase.
@@ -75,18 +76,14 @@ pub struct Anchor {
 struct MapTemplate {
     name: String,
     rows: Vec<Vec<f64>>,
-    norm: Vec<f64>,
-    w: i64,
-    h: i64,
+    template: Template,
 }
 
 /// Holds the plate classifier and the strip templates.
 pub struct Recognizer {
     plate: PlateReader,
     current: Vec<Vec<f64>>,
-    current_norm: Vec<f64>,
-    current_w: i64,
-    current_h: i64,
+    current_template: Template,
     maps: Vec<MapTemplate>,
     pauses: Vec<PausePhrase>,
 }
@@ -96,40 +93,32 @@ impl Recognizer {
     pub fn new() -> Result<Recognizer, Error> {
         let plate = PlateReader::new()?;
         let strip: StripAsset = serde_json::from_slice(crate::STRIP_TEMPLATES_BYTES)?;
-        let current = strip.current;
-        let (current_w, current_h) = template_shape(&current);
-        let current_norm = normalised(&current);
         let mut maps: Vec<MapTemplate> = strip
             .maps
             .into_iter()
             .map(|(name, tmpl)| {
                 let rows = trim_separator(tmpl);
-                let (w, h) = template_shape(&rows);
-                MapTemplate {
+                Ok(MapTemplate {
                     name,
-                    norm: normalised(&rows),
+                    template: Template::new(&rows, u32::MAX / 255)?,
                     rows,
-                    w,
-                    h,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         maps.sort_by(|a, b| a.name.cmp(&b.name));
         let pause_asset: PauseAsset = serde_json::from_slice(crate::PAUSE_TEMPLATES_BYTES)?;
         let pauses = pause_asset
             .phrases
             .into_iter()
             .map(|mut phrase| {
-                phrase.norm = normalised(&phrase.rows);
-                phrase
+                phrase.template = Template::new(&phrase.rows, u16::MAX.into())?;
+                Ok(phrase)
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         Ok(Recognizer {
             plate,
-            current,
-            current_norm,
-            current_w,
-            current_h,
+            current_template: Template::new(&strip.current, u32::MAX / 255)?,
+            current: strip.current,
             maps,
             pauses,
         })
@@ -160,26 +149,12 @@ impl Recognizer {
         let Some((gray, x, y)) = self.gray_anchor(strip) else {
             return String::new();
         };
-        let (w, h) = (strip.w as i64, strip.h as i64);
         let x0 = self.name_x(x);
         let mut best_name = String::new();
         let mut best_score = -2.0f64;
         let mut second_score = -2.0f64;
         for t in &self.maps {
-            let (s, _, _) = best_shift(
-                &gray,
-                Shift {
-                    w,
-                    h,
-                    th: t.h,
-                    tw: t.w,
-                    x0: x0 - 3,
-                    x1: x0 + 6,
-                    y0: y,
-                    y1: y,
-                },
-                &t.norm,
-            );
+            let (s, _, _) = best_shift::<u32>(&gray, x0 - 3..=x0 + 6, y..=y, &t.template);
             if s > best_score {
                 second_score = best_score;
                 best_score = s;
@@ -202,35 +177,17 @@ impl Recognizer {
         let mut second = -2.0f64;
         let mut best_idx: Option<usize> = None;
         let mut scored = false;
+        let masks =
+            [header, card].map(|crop| Image::new(crop.bright_mask(PAUSE_MASK_LEVEL), crop.w, 255));
         for (i, phrase) in self.pauses.iter().enumerate() {
             if phrase.rows.is_empty() || phrase.rows[0].is_empty() {
                 continue;
             }
-            let crop = if phrase.region == "card" {
-                card
-            } else {
-                header
-            };
-            if crop.w == 0 || crop.h == 0 {
+            let mask = &masks[usize::from(phrase.region == "card")];
+            if mask.w == 0 || mask.h == 0 {
                 continue;
             }
-            let mask = crop.bright_mask(PAUSE_MASK_LEVEL);
-            let tw = phrase.rows[0].len() as i64;
-            let th = phrase.rows.len() as i64;
-            let (score, _, _) = best_shift(
-                &mask,
-                Shift {
-                    w: crop.w as i64,
-                    h: crop.h as i64,
-                    th,
-                    tw,
-                    x0: 0,
-                    x1: crop.w as i64 - tw,
-                    y0: 0,
-                    y1: crop.h as i64 - th,
-                },
-                &phrase.norm,
-            );
+            let (score, _, _) = best_shift::<u16>(mask, 0..=mask.w, 0..=mask.h, &phrase.template);
             scored = true;
             if score > best {
                 second = best;
@@ -274,13 +231,13 @@ impl Recognizer {
 
     /// The x where the map name starts: [`NAME_GAP`] px after the `CURRENT:` anchor.
     pub fn name_x(&self, anchor_x: i64) -> i64 {
-        anchor_x + self.current_w + NAME_GAP
+        anchor_x + self.current_template.w + NAME_GAP
     }
 
     /// The strip's autocontrasted luma and the best `CURRENT:` shift, without a threshold.
-    fn locate(&self, strip: &Frame) -> (Vec<u8>, Anchor) {
-        let gray = autocontrast(&strip.gray());
-        if self.current_w == 0 || self.current_h == 0 {
+    fn locate(&self, strip: &Frame) -> (Image, Anchor) {
+        let gray = Image::new(autocontrast(&strip.gray()), strip.w, 1);
+        if self.current_template.w == 0 {
             return (
                 gray,
                 Anchor {
@@ -290,26 +247,12 @@ impl Recognizer {
                 },
             );
         }
-        let (w, h) = (strip.w as i64, strip.h as i64);
-        let (score, x, y) = best_shift(
-            &gray,
-            Shift {
-                w,
-                h,
-                th: self.current_h,
-                tw: self.current_w,
-                x0: 0,
-                x1: w - self.current_w,
-                y0: 0,
-                y1: 3,
-            },
-            &self.current_norm,
-        );
+        let (score, x, y) = best_shift::<u32>(&gray, 0..=gray.w, 0..=3, &self.current_template);
         (gray, Anchor { score, x, y })
     }
 
     /// The strip's autocontrasted luma and the anchor position of `CURRENT:`.
-    fn gray_anchor(&self, strip: &Frame) -> Option<(Vec<u8>, i64, i64)> {
+    fn gray_anchor(&self, strip: &Frame) -> Option<(Image, i64, i64)> {
         let (gray, anchor) = self.locate(strip);
         if anchor.score >= ANCHOR_THRESHOLD {
             Some((gray, anchor.x, anchor.y))
@@ -319,20 +262,58 @@ impl Recognizer {
     }
 }
 
-fn template_shape(rows: &[Vec<f64>]) -> (i64, i64) {
-    if rows.is_empty() || rows[0].is_empty() {
-        (0, 0)
-    } else {
-        (rows[0].len() as i64, rows.len() as i64)
-    }
+/// A template as [`best_shift`] slides it. Its values are doubled: a median over an even
+/// number of frames can end in .5, and doubling keeps every value an exact integer.
+#[derive(Debug, Clone, Default)]
+struct Template {
+    w: i64,
+    h: i64,
+    /// Per row, the column and doubled value of each non-zero pixel.
+    rows: Vec<Vec<(usize, u16)>>,
+    /// The sum of the doubled values.
+    sum: i64,
+    /// The doubled values' distance from their mean.
+    norm: f64,
 }
 
-/// A template's normalised pixels, or nothing for an empty template.
-fn normalised(rows: &[Vec<f64>]) -> Vec<f64> {
-    if template_shape(rows).0 == 0 {
-        return Vec::new();
+impl Template {
+    /// Refuses a template [`best_shift`] cannot score exactly: a value that is not a whole
+    /// or half gray level, or a sum of the doubled values over `most`.
+    fn new(rows: &[Vec<f64>], most: u32) -> Result<Template, Error> {
+        let sum = (rows.iter().flatten().sum::<f64>() * 2.0) as i64;
+        if rows
+            .iter()
+            .flatten()
+            .any(|v| !(0.0..=255.0).contains(v) || (v * 2.0).fract() != 0.0)
+            || sum > i64::from(most)
+        {
+            return Err(Error::Model(
+                "a template's values are not multiples of 0.5, or are too large to score".into(),
+            ));
+        }
+        let w = rows.first().map_or(0, Vec::len);
+        let rows: Vec<Vec<(usize, u16)>> = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| (v * 2.0) as u16)
+                    .enumerate()
+                    .filter(|(_, v)| *v != 0)
+                    .collect()
+            })
+            .collect();
+        Ok(Template {
+            w: w as i64,
+            h: rows.len() as i64,
+            sum,
+            norm: deviation(
+                sum,
+                rows.iter().flatten().map(|(_, v)| (*v as i64).pow(2)).sum(),
+                (w * rows.len()) as i64,
+            ) + 2e-6,
+            rows,
+        })
     }
-    normalise(&flatten(rows))
 }
 
 /// Cuts a map template at the separator its fixed-width capture picked up after the
@@ -378,86 +359,107 @@ pub(crate) fn trim_separator(tmpl: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
     tmpl.into_iter().map(|row| row[..cut].to_vec()).collect()
 }
 
-/// The window and template shape `best_shift` searches.
-pub(crate) struct Shift {
-    pub w: i64,
-    pub h: i64,
-    pub th: i64,
-    pub tw: i64,
-    pub x0: i64,
-    pub x1: i64,
-    pub y0: i64,
-    pub y1: i64,
+/// A gray image as [`best_shift`] searches it.
+struct Image {
+    w: i64,
+    h: i64,
+    /// The gray levels in multiples of `unit`: 255 for a mask of zeros and ones, so that
+    /// sums over it fit 16 bits.
+    pixels: Vec<u8>,
+    unit: i64,
+    /// The [`integral`] images of the gray levels and of their squares.
+    sums: Vec<i64>,
+    squares: Vec<i64>,
 }
 
-/// Slides a normalised template over the gray image and returns the best correlation
-/// and where it was found. `x1` and `y1` are inclusive.
-pub(crate) fn best_shift(gray: &[u8], shift: Shift, template: &[f64]) -> (f64, i64, i64) {
-    let Shift {
-        w,
-        h,
-        th,
-        tw,
-        x0,
-        x1,
-        y0,
-        y1,
-    } = shift;
-    if th == 0 || tw == 0 || th > h || tw > w {
-        return (-2.0, -1, -1);
+impl Image {
+    fn new(pixels: Vec<u8>, w: usize, unit: i64) -> Image {
+        Image {
+            w: w as i64,
+            h: pixels.len().checked_div(w).unwrap_or(0) as i64,
+            sums: integral(&pixels, w, |v| v * unit),
+            squares: integral(&pixels, w, |v| (v * unit).pow(2)),
+            pixels,
+            unit,
+        }
     }
-    let x1 = x1.min(w - tw);
-    let y1 = y1.min(h - th);
-    let mut best = -2.0f64;
-    let mut bx = -1i64;
-    let mut by = -1i64;
-    let mut y = y0;
-    while y <= y1 {
-        if y >= 0 {
-            let mut x = x0;
-            while x <= x1 {
-                if x >= 0 {
-                    let s = correlate(gray, w, x, y, th, tw, template);
-                    if s > best {
-                        best = s;
-                        bx = x;
-                        by = y;
-                    }
+}
+
+/// Slides a template over the positions `xs` and `ys` of the image and returns the best
+/// correlation and where it was found. Positions where the template does not fit are
+/// skipped.
+///
+/// The sums a correlation needs are exact integers, so the window's own sums come from
+/// [`integral`] images, and each template pixel is added to a whole row of positions at
+/// once. `S` has to hold the template's sum times the largest pixel.
+fn best_shift<S>(
+    image: &Image,
+    xs: RangeInclusive<i64>,
+    ys: RangeInclusive<i64>,
+    template: &Template,
+) -> (f64, i64, i64)
+where
+    S: Copy + Default + AddAssign + Mul<Output = S> + From<u8> + From<u16> + Into<i64>,
+{
+    let (tw, th) = (template.w, template.h);
+    let (x0, y0) = (*xs.start().max(&0), *ys.start().max(&0));
+    let x1 = *xs.end().min(&(image.w - tw));
+    let y1 = *ys.end().min(&(image.h - th));
+    let mut best = (-2.0f64, -1i64, -1i64);
+    if tw == 0 || x1 < x0 {
+        return best;
+    }
+    let n = tw * th;
+    let window = |table: &[i64], x: i64, y: i64| {
+        let at = |x: i64, y: i64| table[(y * (image.w + 1) + x) as usize];
+        at(x + tw, y + th) - at(x, y + th) - at(x + tw, y) + at(x, y)
+    };
+    let mut products = vec![S::default(); (x1 - x0 + 1) as usize];
+    for y in y0..=y1 {
+        products.fill(S::default());
+        for (row, pixels) in image
+            .pixels
+            .chunks_exact(image.w as usize)
+            .skip(y as usize)
+            .zip(&template.rows)
+        {
+            // Nearly half the rows of a pause mask are blank.
+            if row.iter().fold(0, |bits, v| bits | v) == 0 {
+                continue;
+            }
+            for &(dx, t) in pixels {
+                let t = S::from(t);
+                for (product, &v) in products.iter_mut().zip(&row[x0 as usize + dx..]) {
+                    *product += t * S::from(v);
                 }
-                x += 1;
             }
         }
-        y += 1;
+        for (x, &product) in (x0..).zip(&products) {
+            let sum = window(&image.sums, x, y);
+            let product: i64 = product.into() * image.unit;
+            let score = (n * product - sum * template.sum) as f64
+                / n as f64
+                / ((deviation(sum, window(&image.squares, x, y), n) + 255e-6) * template.norm);
+            if score > best.0 {
+                best = (score, x, y);
+            }
+        }
     }
-    (best, bx, by)
+    best
 }
 
-/// The dot product of the normalised template with the normalised patch. It computes
-/// `(v / norm) * t` in that order so reads stay bit-identical to the recorded fixtures.
-fn correlate(gray: &[u8], w: i64, x: i64, y: i64, th: i64, tw: i64, template: &[f64]) -> f64 {
-    let mut mean = 0.0;
-    for dy in 0..th {
-        let row = (y + dy) * w + x;
-        for dx in 0..tw {
-            mean += gray[(row + dx) as usize] as f64 / 255.0;
+/// The integral image of `value` over the gray image: entry `(x, y)` of its rows of
+/// `w + 1` is the sum over the pixels above and left of `(x, y)`.
+fn integral(gray: &[u8], w: usize, value: impl Fn(i64) -> i64) -> Vec<i64> {
+    let mut out = vec![0i64; w + 1];
+    for row in gray.chunks_exact(w.max(1)) {
+        let above = out.len() - w;
+        let mut sum = 0;
+        out.push(0);
+        for (x, &v) in row.iter().enumerate() {
+            sum += value(v as i64);
+            out.push(out[above + x] + sum);
         }
     }
-    let n = (th * tw) as f64;
-    mean /= n;
-    let mut norm = 0.0;
-    let mut patch = Vec::with_capacity((th * tw) as usize);
-    for dy in 0..th {
-        let row = (y + dy) * w + x;
-        for dx in 0..tw {
-            let v = gray[(row + dx) as usize] as f64 / 255.0 - mean;
-            patch.push(v);
-            norm += v * v;
-        }
-    }
-    norm = norm.sqrt() + 1e-6;
-    let mut sum = 0.0;
-    for (i, v) in patch.iter().enumerate() {
-        sum += (v / norm) * template[i];
-    }
-    sum
+    out
 }

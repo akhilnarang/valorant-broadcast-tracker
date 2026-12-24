@@ -20,6 +20,9 @@ pub const FRAME_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 3;
 pub const TEMPLATE_MIN_CONFIDENCE: f64 = 0.65;
 /// The recognizer also re-reads scores and the map strip this often.
 pub const RECOGNIZER_EVERY_SECOND: i64 = 5;
+/// After this many tag OCR reads in a row that name neither team, the screen most likely
+/// shows other teams, and only the scheduled and jump reads still run the OCR.
+pub const TAG_REFUSALS: i64 = 15;
 /// Fastest spacing between two score changes: 30 s buy + 7 s end phase + ~8 s of play.
 pub const MIN_ROUND_SECONDS: i64 = 45;
 /// A rejected series must stand this long, uncontested, before it can replace the run's score.
@@ -513,6 +516,8 @@ pub struct Tracker {
     pub plates: Option<learned::Crops>,
     /// The OCR that reads what the crops cannot and teaches them.
     pub tag_reader: Option<Box<dyn TagReader + Send>>,
+    /// OCR reads in a row that named neither expected code.
+    pub tag_refusals: i64,
     /// The experimental full-table reader.
     pub scoreboard: Option<Box<dyn ScoreboardReader + Send>>,
     /// A replay-only substitute for the match context's team tags.
@@ -565,6 +570,7 @@ impl Tracker {
             shadow: false,
             plates: None,
             tag_reader: None,
+            tag_refusals: 0,
             scoreboard: None,
             expected_teams: Vec::new(),
             plate_candidate: Sides::default(),
@@ -645,6 +651,7 @@ impl Tracker {
             self.visual = Sides::default();
             self.plate_candidate = Sides::default();
             self.plate_count = 0;
+            self.tag_refusals = 0;
             self.reset_map_candidate();
             self.last_strip.clear();
             self.join = None;
