@@ -225,9 +225,12 @@ async fn read(source: &str, decoder: &mut Decoder) -> io::Result<bool> {
     let (listed, mut unread) = channel(LIVE_EDGE);
     let write = async {
         let mut next = 0;
-        while let Some((sequence, map, url)) = unread.recv().await {
+        while let Some((sequence, map, low_latency, url)) = unread.recv().await {
             if sequence < next {
                 continue;
+            }
+            if next == 0 {
+                decoder.thinner.anchor = low_latency;
             }
             if let Some(map) = map
                 && decoder.map.as_ref() != Some(&map)
@@ -412,7 +415,7 @@ async fn follow(
     client: &Client,
     url: &Url,
     mut first: Option<Fetched>,
-    listed: Sender<(u64, Option<Url>, Url)>,
+    listed: Sender<(u64, Option<Url>, bool, Url)>,
 ) -> io::Result<bool> {
     let mut finished = None;
     let mut prefetched = None;
@@ -435,6 +438,8 @@ async fn follow(
             Ok((base, playlist)) => {
                 let ended = playlist.ended;
                 let start = playlist.start();
+                // One that is an ad counts too, since a connection can begin in a break.
+                let low_latency = playlist.segments.iter().any(|segment| segment.prefetch);
                 for segment in playlist.segments {
                     let next = if segment.prefetch {
                         &mut prefetched
@@ -457,7 +462,7 @@ async fn follow(
                     if !segment.ad {
                         let address = |uri: &String| base.join(uri).map_err(io::Error::other);
                         let map = segment.map.as_ref().map(address).transpose()?;
-                        let listing = (segment.sequence, map, address(&segment.uri)?);
+                        let listing = (segment.sequence, map, low_latency, address(&segment.uri)?);
                         // Fails only once the writer has, which ends this too.
                         let _ = listed.send(listing).await;
                     }
