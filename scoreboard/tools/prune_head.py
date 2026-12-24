@@ -1,6 +1,6 @@
 # /// script
-# requires-python = ">=3.10"
-# dependencies = ["onnx", "numpy"]
+# requires-python = ">=3.12"
+# dependencies = ["numpy==2.5.4", "onnx==1.24.0"]
 # ///
 """Prune the PP-OCRv6 recognition head to the scoreboard's alphabet.
 

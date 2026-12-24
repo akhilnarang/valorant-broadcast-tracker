@@ -5,8 +5,8 @@ use vbt_vision::learned;
 use vbt_vision::scene::Scene;
 
 use super::{
-    Event, RECOGNIZER_EVERY_SECOND, SCOREBOARD_EVERY_SECONDS, Score, TAG_REFUSALS, Tracker,
-    advance_of, kind,
+    BROADCAST_TABLE, Event, RECOGNIZER_EVERY_SECOND, SCOREBOARD_EVERY_SECONDS, Score, TAG_REFUSALS,
+    Tracker, advance_of, kind,
 };
 
 impl Tracker {
@@ -187,6 +187,7 @@ impl Tracker {
             }
         }
         plate.ok = !plate.left.is_empty() && !plate.right.is_empty() && plate.left != plate.right;
+        // Only when both tags read: a lone `T1` on a caster camera must not be learned.
         if plate.ok
             && ocr.iter().all(|code| !code.is_empty())
             && let Some(plates) = self.plates.as_mut()
@@ -257,7 +258,7 @@ impl Tracker {
         let Some(table) = table else {
             return;
         };
-        if table.layout != "broadcast_table" && table.players.is_empty() {
+        if table.layout != BROADCAST_TABLE && table.players.is_empty() {
             return;
         }
         let round = table.round_displayed.unwrap_or(0);

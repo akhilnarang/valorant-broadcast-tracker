@@ -1,10 +1,10 @@
 //! The `CURRENT: <MAP>` strip name reader: lexicon-constrained CTC over the name window.
 //!
 //! The template matcher in `vbt_vision::recognizer` is a pixel-correlation fallback. Its
-//! margin over the runner-up can collapse when the broadcast's rendering changes (see the
-//! Summit/Sunset case in `docs/scoreboard-native.md`). This reader scores all thirteen map
-//! names as CTC label sequences over the model's per-timestep softmax and accepts the best
-//! only past a likelihood margin, so it needs no per-map asset.
+//! margin over the runner-up can collapse when the broadcast's rendering changes: one Summit
+//! strip beat Sunset by only 0.022. This reader scores all thirteen map names as CTC label
+//! sequences over the model's per-timestep softmax and accepts the best only past a
+//! likelihood margin, so it needs no per-map asset.
 //!
 //! A lexicon score alone cannot tell a map name from arbitrary text: with only known names
 //! as competitors, unknown text still makes its closest name win by the same wide margin
@@ -52,12 +52,13 @@ pub const NAME_ROWS: i64 = 12;
 /// The CTC margin (nats) the best name needs over the runner-up.
 ///
 /// Measured over 4152 real frames: every accepted read scored at least 21.0 nats and every
-/// refused candidate at most 6.4, so this floor sits in an empty band. The margin's job is
-/// to refuse the short names that win a blurry or text-free window (`BIND` is the usual
-/// runner-up).
+/// refused candidate at most 6.4, so this floor sits in an empty band. The two closest maps
+/// are Summit (21.0) and Lotus (21.8). The margin's job is to refuse the short names that
+/// win a blurry or text-free window (`BIND` is the usual runner-up).
 pub const MAP_MARGIN: f64 = 16.0;
 /// The CTC score per character (nats) below which a read is refused: a longer name must
-/// not lose to a short one just because it has more terms to explain.
+/// not lose to a short one just because it has more terms to explain. The worst accepted
+/// read scored -2.74.
 pub const MAP_PER_CHAR: f64 = -3.0;
 /// The `CURRENT:` correlation below which the name read cannot carry the strip alone.
 ///
@@ -151,6 +152,9 @@ impl Reader {
     /// did not rank first. Both paths require the free decode to support the model's
     /// name, so text that is not a map is refused instead of being matched to its
     /// closest name.
+    ///
+    /// When unsure it refuses: a missed read waits for the veto or the next check, but a
+    /// wrong one starts a run under the wrong map.
     pub fn map(&self, vision: &Recognizer, strip: &Frame) -> String {
         let Some(read) = self.read(vision, strip) else {
             return String::new();

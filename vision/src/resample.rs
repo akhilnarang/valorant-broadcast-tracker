@@ -4,6 +4,7 @@
 //! It keeps imaging's pass order (horizontal then vertical, rounding to `u8`
 //! between the two), its weight normalisation and its float operation order: the
 //! alpha factor of 255 stays in the sums, and the result is `c * (1/a)`, not `c/a`.
+//! Compare a replay's output before replacing this with a library's resizer.
 
 use std::f64::consts::PI;
 

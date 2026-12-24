@@ -12,7 +12,9 @@ use vbt_scoreboard::schema::Context;
 use vbt_vision::frame::Frame;
 use vbt_vision::recognizer::{PauseRead, Recognizer};
 
-use crate::tracker::{ScoreboardObservation, ScoreboardPlayer, ScoreboardReader, ScoreboardTeam};
+use crate::tracker::{
+    BROADCAST_TABLE, ScoreboardObservation, ScoreboardPlayer, ScoreboardReader, ScoreboardTeam,
+};
 
 /// The recognizer the tracker runs with the model available: the template recognizer,
 /// with the strip name read answered by the CTC lexicon reader instead of by the
@@ -114,7 +116,7 @@ impl ScoreboardReader for InProcess {
             Ok(Some(table)) => Ok(Some(ScoreboardObservation {
                 round_displayed: table.round,
                 // No detector yet: the native reader only ever reports the broadcast table.
-                layout: "broadcast_table".to_string(),
+                layout: BROADCAST_TABLE.to_string(),
                 teams: table
                     .teams
                     .into_iter()

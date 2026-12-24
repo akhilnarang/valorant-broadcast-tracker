@@ -7,7 +7,12 @@ use crate::regions::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::resample::{Filter, resize_gray};
 
 /// The per-plate softmax floor below which a read is refused.
+///
+/// Not higher: covered plates misread at 0.91 to 0.98, but real digits score there too (the
+/// 8 on GE vs VIT, 0.96). The tracker's confirmation rules catch the misreads.
 pub const CONFIDENCE: f64 = 0.90;
+/// A digit's width over its height.
+const DIGIT_ASPECT: f64 = 0.72;
 
 /// The digit logistic regression: one weight row per class over the 24x32 canvas.
 pub struct Lr {
@@ -212,7 +217,8 @@ pub fn autocontrast(gray: &[u8]) -> Vec<u8> {
     gray.iter().map(|v| lut[*v as usize]).collect()
 }
 
-/// Otsu's threshold, scanning levels in order and keeping the first maximum.
+/// Otsu's threshold, scanning levels in order and keeping the first maximum. Another tie
+/// rule changes the mask on about 1% of plate crops.
 pub fn otsu(gray: &[u8]) -> usize {
     let mut hist = [0usize; 256];
     let mut total = 0f64;
@@ -305,7 +311,7 @@ fn split_touching(mask: &[u8], w: usize, b: Rect) -> Vec<Rect> {
         }
     }
     let height = (b.bottom - b.top) as f64;
-    if width < 20 || ((b.right - b.left) as f64) < 1.6 * 0.72 * height {
+    if width < 20 || ((b.right - b.left) as f64) < 1.6 * DIGIT_ASPECT * height {
         return vec![b];
     }
     let low = (width as f64 * 0.35) as usize;

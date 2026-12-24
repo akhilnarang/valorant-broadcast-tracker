@@ -16,7 +16,8 @@ pub struct Crop {
 }
 
 impl Crop {
-    /// Resize and lay out one RGB crop, as §3.1 specifies.
+    /// Resizes and lays out one RGB crop. For an upscaled crop, Catmull-Rom equals the PIL
+    /// bicubic that the thresholds were measured with.
     pub fn prepare(crop: &Frame) -> Result<Crop, Error> {
         if crop.w == 0 || crop.h == 0 {
             return Err(Error::Tensor("cannot prepare an empty crop".into()));
@@ -79,8 +80,8 @@ impl Batch {
         }
     }
 
-    /// The batch width the §3.1 constants ask for, grown to a multiple of 8 when a crop
-    /// resizes wider. The 720p right-name boxes resize to 307 px, for example.
+    /// The batch width: `nominal`, grown to a multiple of 8 when a crop resizes wider. The
+    /// 720p right-name boxes resize to 307 px, for example.
     pub fn width_for(crops: &[Crop], nominal: usize) -> usize {
         let widest = crops.iter().map(|c| c.width).max().unwrap_or(0);
         let rounded = (widest + 7) & !7;

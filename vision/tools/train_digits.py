@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["numpy==2.5.4", "scipy==1.18.1", "scikit-learn==1.9.1", "pillow"]
+# dependencies = ["numpy==2.5.4", "scipy==1.18.1", "scikit-learn==1.9.1", "pillow==13.0.0"]
 # ///
 """Train the score-plate digit classifier, `assets/recognizer/digits_lr.bin`.
 
@@ -13,9 +13,9 @@ on two glyph sets:
 - the 192 glyphs in `assets/glyphs/`.
 
 The output layout, all little-endian: i32 classes, i32 features, i32 class ids,
-f32 intercepts, f32 coefficients row-major. With the pinned versions above the output
-is byte-identical to the committed file on x86-64. On aarch64 some weights differ in
-their last float32 bit.
+f32 intercepts, f32 coefficients row-major. Even with the pinned versions above, the
+last digits of the weights depend on the CPU and on the number of BLAS threads, so a
+rebuild need not be byte-identical to the committed file.
 
 Usage:
     uv run vision/tools/train_digits.py [--glyphs DIR] [--output PATH]
@@ -48,7 +48,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def fetch_archive() -> Path:
     """Download the harvested glyphs into the user cache and unpack them, once."""
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vbt"
-    glyphs = cache / "digits-train-v1"
+    glyphs = cache / f"digits-train-{ARCHIVE_SHA256}"
     if glyphs.exists():
         return glyphs / "glyphs"
     # The asset host refuses urllib's default User-Agent.
@@ -59,7 +59,7 @@ def fetch_archive() -> Path:
         raise SystemExit(
             f"{ARCHIVE_URL}: sha256 is {digest}, expected {ARCHIVE_SHA256}"
         )
-    partial = cache / "digits-train-v1.part"
+    partial = glyphs.with_suffix(".part")
     partial.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:zst") as tar:
         tar.extractall(partial, filter="data")

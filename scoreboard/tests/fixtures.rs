@@ -1,4 +1,4 @@
-//! §5 verification on the shared fixtures: the three inputs, the null frame, the padding
+//! Verification on the shared fixtures: the three inputs, the null frame, the padding
 //! check, and the `--serve` stdio protocol. The strip name and team tag readers'
 //! contracts run on the shared frames too.
 
@@ -18,6 +18,7 @@ use vbt_vision::regions::MAP_STRIP;
 
 include!("../../testdata/fixture.rs");
 
+/// `tl-g2-r6.png` is TL vs G2 on Abyss: VOD 2890572310 at 15:54:45, 1080p.
 const TL_CONTEXT: &[u8] = include_bytes!("../testdata/tl-g2-context.json");
 const TL_EXPECTED: &[u8] = include_bytes!("../testdata/tl-g2-r6.expected.json");
 const XLG_CONTEXT: &[u8] = include_bytes!("../testdata/xlg-kc-context.json");
@@ -125,10 +126,10 @@ fn non_table_frame_is_null() {
     assert!(scoreboard.is_none(), "start frame must not report a table");
 }
 
-/// Padding must not change which candidate wins each field (§3.1). Absolute CTC
+/// Padding must not change which candidate wins each field. Absolute CTC
 /// scores rise with padding (extra timesteps admit more paths), so a score-normalised
 /// threshold can flip between runs; on the TL fixture the 1080p/720p left tag only clears
-/// `score/len >= -3.0` in the batched run, which is the run §3.1 prescribes and the one
+/// `score/len >= -3.0` in the batched run, which is the run the reader makes and the one
 /// whose output matches the expected JSON. The winner itself is invariant everywhere.
 #[test]
 fn padding_does_not_change_winning_candidates() {
@@ -150,6 +151,17 @@ fn padding_does_not_change_winning_candidates() {
         let ctx = context(context_bytes);
         let mut auto = Reader::with_mode(2, BatchMode::Auto).unwrap();
         auto.analyze(frame, &ctx).unwrap();
+        // The acceptance thresholds were set with this much room over them on these frames.
+        for read in auto.decisions() {
+            let floor = match read.field.split('_').next() {
+                Some("name") => 25.0,
+                Some("kda") => 7.0,
+                Some("round") => 5.0,
+                Some("tag") => 14.0,
+                _ => continue,
+            };
+            assert!(read.margin >= floor, "{read:?}, want a margin of {floor}");
+        }
         let batched: Vec<_> = auto
             .decisions()
             .iter()

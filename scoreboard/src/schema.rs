@@ -1,4 +1,4 @@
-//! Serde structs for the context file (§3.5) and the canonical output (§3.4).
+//! Serde structs for the context file and the canonical output.
 
 use serde::{Deserialize, Serialize};
 

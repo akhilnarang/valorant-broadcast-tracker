@@ -1,4 +1,4 @@
-//! The §2 pixel boxes at 1920x1080 and the pre-inference presence gate.
+//! The table's pixel boxes at 1920x1080 and the pre-inference presence gate.
 
 use vbt_vision::frame::{Frame, Rect, round_half_even};
 
@@ -26,7 +26,8 @@ pub fn name_box(right: bool, i: usize) -> Rect {
     }
 }
 
-/// K/D/A cell box, `cx ± 13 x cy ± 12`; two-digit values stay centred.
+/// K/D/A cell box, `cx ± 13 x cy ± 12`; two-digit values stay centred. Each number is
+/// cropped alone because the model reads `/` as `1` or `3`.
 pub fn cell_box(right: bool, i: usize, j: usize) -> Rect {
     let cy = row_centre(i);
     let cx = cell_centre(right, j);

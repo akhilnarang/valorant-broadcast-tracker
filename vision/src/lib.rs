@@ -19,8 +19,12 @@ pub mod resample;
 pub mod scene;
 pub mod templates;
 
-/// The score-plate logistic regression.
+/// The score-plate logistic regression, built by `vision/tools/train_digits.py`.
 pub const DIGITS_LR_BYTES: &[u8] = include_bytes!("../../assets/recognizer/digits_lr.bin");
+// The two dimensions, then an id, an intercept and a canvas of weights for each digit.
+const _: () = assert!(
+    DIGITS_LR_BYTES.len() == 4 * (2 + 10 * (2 + regions::GLYPH_WIDTH * regions::GLYPH_HEIGHT))
+);
 
 /// The map-strip word templates (`current` plus one per map).
 pub const STRIP_TEMPLATES_BYTES: &[u8] =

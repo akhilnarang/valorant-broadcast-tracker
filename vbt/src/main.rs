@@ -48,7 +48,8 @@ struct Args {
     /// Append every event, including rejects, as JSON lines.
     #[arg(long = "events-file")]
     events_file: Option<String>,
-    /// Replay only: series map names, comma-separated, standing in for the veto.
+    /// Replay only: series map names, comma-separated, standing in for the veto. Without
+    /// it, a replay's first map is game 1.
     #[arg(long = "map-order")]
     map_order: Option<String>,
     /// Log at debug level.

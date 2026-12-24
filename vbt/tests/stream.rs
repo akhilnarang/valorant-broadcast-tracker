@@ -511,8 +511,6 @@ fn test_verbose_logs_debug_lines() {
     use vbt_vision::frame::Frame;
     use vbt_vision::regions;
 
-    const STRIPS: usize = 30;
-    const STRIP: usize = FRAME_HEIGHT / STRIPS;
     let mut selected = Vec::new();
     for term in stream::DECODE_VF
         .split("select='")
@@ -521,7 +519,7 @@ fn test_verbose_logs_debug_lines() {
         .split('\'')
         .next()
         .unwrap()
-        .replace("STRIPS", &STRIPS.to_string())
+        .replace("STRIPS", &stream::STRIPS.to_string())
         .split('+')
     {
         let nums: Vec<usize> = term
@@ -534,11 +532,11 @@ fn test_verbose_logs_debug_lines() {
         } else if term.starts_with("between(") {
             (nums[1], nums[2] + 1)
         } else if term.starts_with("gte(") {
-            (nums[1], STRIPS)
+            (nums[1], stream::STRIPS)
         } else {
             panic!("unexpected select term: {term}");
         };
-        selected.push(start * STRIP..end * STRIP);
+        selected.push(start * stream::STRIP..end * stream::STRIP);
     }
     assert_eq!(selected.as_slice(), &stream::ROWS);
 

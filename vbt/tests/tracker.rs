@@ -67,9 +67,40 @@ fn test_two_reads_move_the_score() {
 // The deciding 13-5 is on screen for about a second, so the panel reads it once and
 // the next frame is the FRAG OUT break card with no HUD. The unconfirmed but
 // map-winning read must still end the map through the normal path, not stall at
-// 12-5 until Riot's late confirmation.
+// 12-5 until Riot's late confirmation. 13 rounds without a lead of two are overtime.
 #[test]
 fn test_single_map_winning_read_ends_the_map() {
+    for (left, ends) in [(11, true), (12, false)] {
+        let (mut tracker, _) = test_tracker();
+        set_active(
+            &mut tracker,
+            MapRun {
+                name: "Summit".into(),
+                match_id: "match".into(),
+                map_number: 2,
+                left_code: "VIT".into(),
+                right_code: "LOUD".into(),
+                score: Score { left, right: 12 },
+                ..Default::default()
+            },
+        );
+        let events = capture(&mut tracker);
+        let index = tracker.active.unwrap();
+        tracker.record_score(index, Score { left, right: 13 }, 1, false);
+        let kinds: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.kind.clone())
+            .collect();
+        let want: &[&str] = if ends {
+            &["round", "map_end"]
+        } else {
+            &["round"]
+        };
+        assert_eq!(kinds, want, "{left}-13");
+    }
+
     let (mut tracker, riot) = test_tracker();
     {
         let mut state = riot.get();
@@ -3073,6 +3104,15 @@ fn test_late_cut_closes_the_map_without_a_winner_and_starts_the_next_veto_map() 
             },
             true,
             true,
+        ),
+        // Three rounds short of a win, a cut that hid two cannot have hidden the end.
+        (
+            Score {
+                left: 10,
+                right: 10,
+            },
+            false,
+            false,
         ),
         (Score { left: 6, right: 5 }, false, false),
     ] {
