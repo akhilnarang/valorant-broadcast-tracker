@@ -12,8 +12,6 @@
 //! variants of [`STRETCHES`]: TL 7/240 to 181/240, T1 1/247 to 240/248, KC 87/98 to 94/98
 //! and TYL 21/125 to 125/125.
 
-use std::sync::Arc;
-
 use image::imageops::FilterType;
 
 use vbt_vision::frame::{Frame, Rect};
@@ -62,7 +60,7 @@ pub struct TagRead {
 
 /// The tag reader over the recognition model.
 pub struct Reader {
-    model: Arc<Model>,
+    model: Model,
 }
 
 /// The letters of `text` as the free decode is compared: alphanumerics only, upper-cased,
@@ -122,11 +120,11 @@ impl Reader {
     /// exactly: with the strip's 5-nat tolerance GEN was accepted on SEN, T1 on TL and VT on
     /// VIT.
     fn side(&self, probs: &[f32], t: usize, a: &str, b: &str) -> TagRead {
-        let c = self.model.classes.len();
+        let c = self.model.classes().len();
         let score = |word: &str| {
             [word.to_string(), word.to_lowercase()]
                 .iter()
-                .filter_map(|variant| ctc::extension(variant, &self.model.index))
+                .filter_map(|variant| ctc::extension(variant, self.model.index()))
                 .map(|ext| ctc::score(probs, c, t, &ext))
                 .fold(f64::NEG_INFINITY, f64::max)
         };
@@ -145,7 +143,7 @@ impl Reader {
                 .max_by(|x, y| x.1.total_cmp(y.1))
                 .map_or(0, |(index, _)| index);
             if class != 0 && class != previous {
-                free.push(self.model.classes[class]);
+                free.push(self.model.classes()[class]);
             }
             previous = class;
         }

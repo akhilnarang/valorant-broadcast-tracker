@@ -1,7 +1,6 @@
 //! The table pipeline: presence gate, chunked inference batches, accept rules, assembly.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use vbt_vision::frame::Frame;
 use vbt_vision::plates::{PlateReader, PlateScore};
@@ -60,7 +59,7 @@ pub struct Decision {
 
 /// The standalone reader: recognition model, plate classifier, and last frame's log.
 pub struct Reader {
-    model: Arc<Model>,
+    model: Model,
     plates: PlateReader,
     mode: BatchMode,
     decisions: Vec<Decision>,
@@ -101,8 +100,8 @@ impl Reader {
             decisions,
         } = self;
         let mode = *mode;
-        let class_count = model.classes.len();
-        let index = &model.index;
+        let class_count = model.classes().len();
+        let index = model.index();
 
         // Team scores come from the logistic-regression plates, not the model.
         let left_score = plates.score(&frame.crop(geometry::SCORE_LEFT));

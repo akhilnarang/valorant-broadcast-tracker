@@ -16,8 +16,6 @@
 //! Geometry: the vision recognizer locates `CURRENT:`, and the name window starts
 //! [`vbt_vision::recognizer::NAME_GAP`] px after it, 12 rows tall, [`NAME_WINDOW`] wide.
 
-use std::sync::Arc;
-
 use vbt_vision::frame::{Frame, Rect};
 use vbt_vision::recognizer::{Anchor, Recognizer};
 
@@ -131,7 +129,7 @@ fn word_matches(word: &str, word_score: f64, name: &str, name_score: f64) -> boo
 
 /// The strip name reader: the recognition model and the map-name lexicon.
 pub struct Reader {
-    model: Arc<Model>,
+    model: Model,
 }
 
 impl Reader {
@@ -186,16 +184,16 @@ impl Reader {
             .collect();
         let best = ctc::best(
             &probs.0,
-            self.model.classes.len(),
+            self.model.classes().len(),
             probs.1,
-            &self.model.index,
+            self.model.index(),
             &candidates,
             true,
         )?;
         let free = self.free_word(&probs.0, probs.1);
-        let free_score = ctc::extension(&free, &self.model.index)
+        let free_score = ctc::extension(&free, self.model.index())
             .map_or(f64::NEG_INFINITY, |ext| {
-                ctc::score(&probs.0, self.model.classes.len(), probs.1, &ext)
+                ctc::score(&probs.0, self.model.classes().len(), probs.1, &ext)
             });
         let (upper, display) = MAP_NAMES[best.index];
         let per_char = best.score / upper.chars().count() as f64;
@@ -222,7 +220,7 @@ impl Reader {
         let mut previous = usize::MAX;
         let mut blanks = 0usize;
         for t in 0..t_used {
-            let row = &probs[t * self.model.classes.len()..][..self.model.classes.len()];
+            let row = &probs[t * self.model.classes().len()..][..self.model.classes().len()];
             let class = row
                 .iter()
                 .enumerate()
@@ -232,7 +230,7 @@ impl Reader {
                 blanks += 1;
                 continue;
             }
-            if self.model.classes[class] == ' ' {
+            if self.model.classes()[class] == ' ' {
                 return word;
             }
             if class == previous && blanks == 0 {
@@ -241,7 +239,7 @@ impl Reader {
             if !word.is_empty() && blanks >= FREE_GAP {
                 return word;
             }
-            word.push(self.model.classes[class]);
+            word.push(self.model.classes()[class]);
             previous = class;
             blanks = 0;
         }
