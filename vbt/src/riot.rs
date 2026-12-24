@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::tracker::{Riot as RiotSource, ScoreMap, Sides, Team};
+use crate::tracker::{Riot as RiotSource, ScoreMap, Sides, Team, game_state};
 
 /// The persisted esports API base.
 pub const API: &str = "https://esports-api.service.valorantesports.com/persisted/val";
@@ -16,6 +16,9 @@ pub const API: &str = "https://esports-api.service.valorantesports.com/persisted
 pub const API_KEY: &str = "0TvQnueqKa5mxJntVWt0w4LpLfEkrV1Ta8rQBb9Z";
 /// The pause between background polls.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a cache can go on serving one of Riot's answers: `max-age=60` and
+/// `stale-while-revalidate=60`.
+pub const CACHE_SECONDS: i64 = 120;
 /// Bounds one API call.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -202,7 +205,7 @@ impl RiotSource for LiveRiot {
     fn map_number(&self, maps_played: i64) -> i64 {
         let (_, game_match) = self.snapshot();
         for game in &game_match.games {
-            if game.state == "inProgress" {
+            if game.state == game_state::IN_PROGRESS {
                 return game.number;
             }
         }

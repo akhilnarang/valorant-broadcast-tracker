@@ -1,4 +1,4 @@
-//! Lexicon-constrained CTC scoring in the log domain, per §3.2.
+//! Lexicon-constrained CTC scoring in the log domain.
 //!
 //! The model never decodes text freely. For each candidate string we build the extended
 //! class sequence `0, c1, 0, c2, ..., cn, 0` and run the forward CTC recursion over the
