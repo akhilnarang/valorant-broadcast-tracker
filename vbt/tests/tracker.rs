@@ -334,7 +334,7 @@ fn test_replay_emits_rounds_without_a_live_riot() {
     assert_eq!(run.name, "Split");
 
     let recognizer = FixedPairRecognizer::new(Score { left: 1, right: 0 });
-    tracker.recognizer = Some(Box::new(recognizer.clone()));
+    tracker.recognizer = Some(Box::new(recognizer));
     let frame = occluded_plate_frame();
     tracker.step(11, &frame);
     tracker.step(12, &frame); // the round is confirmed on the replay's second frame
@@ -450,7 +450,7 @@ fn test_shadow_audits_abyss_without_publishing() {
         stale.learn(&other, ["TL", "G2"]).unwrap();
     }
     engine.plates = Some(stale);
-    engine.tag_reader = Some(Box::new(OnceTags(Default::default())));
+    engine.tag_reader = Some(Box::new(OnceTags(std::sync::Mutex::default())));
     let publisher = FakePublisher::new(true);
     engine.publish = Some(Box::new(publisher.clone()));
     let events = capture(&mut engine);

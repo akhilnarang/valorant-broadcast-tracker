@@ -100,13 +100,12 @@ impl Tracker {
             right_confidence: plate.right_confidence,
             ..Default::default()
         };
-        let active_matches = self
+        if let Some(run) = self
             .active_run()
-            .is_some_and(|run| run.match_id == event.match_id && !run.ended);
-        if active_matches {
-            let idx = self.active.unwrap();
-            event.map = self.maps[idx].name.clone();
-            event.map_number = self.maps[idx].map_number;
+            .filter(|run| run.match_id == event.match_id && !run.ended)
+        {
+            event.map = run.name.clone();
+            event.map_number = run.map_number;
         } else {
             event.map_number = self.next_map_number("", &event.match_id.clone());
             event.map = self.veto_name(&event.match_id.clone(), event.map_number);
@@ -127,7 +126,7 @@ impl Tracker {
             }
         }
         // A frame's missing evidence must stay missing, not inherit the run's plates.
-        self.deliver(event);
+        self.deliver(&event);
     }
 
     /// Reads both plates from the learned crops, and asks the OCR when they leave a plate

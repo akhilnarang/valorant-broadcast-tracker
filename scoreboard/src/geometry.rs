@@ -12,15 +12,8 @@ pub const fn row_centre(i: usize) -> i64 {
 
 /// Left (false) and right (true) K/D/A cell centres.
 pub const fn cell_centre(right: bool, j: usize) -> f64 {
-    match (right, j) {
-        (false, 0) => 849.5,
-        (false, 1) => 886.5,
-        (false, 2) => 923.5,
-        (true, 0) => 997.0,
-        (true, 1) => 1034.0,
-        (true, 2) => 1071.0,
-        _ => unreachable!(),
-    }
+    const CENTRES: [[f64; 3]; 2] = [[849.5, 886.5, 923.5], [997.0, 1034.0, 1071.0]];
+    CENTRES[right as usize][j]
 }
 
 /// Player name box; ink is left-aligned on the left and right-aligned on the right.
@@ -117,6 +110,6 @@ fn median(values: &[u8]) -> f64 {
     if sorted.len() % 2 == 1 {
         sorted[mid] as f64
     } else {
-        (sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0
+        f64::midpoint(sorted[mid - 1] as f64, sorted[mid] as f64)
     }
 }

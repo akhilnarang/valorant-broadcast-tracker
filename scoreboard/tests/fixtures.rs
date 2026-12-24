@@ -36,7 +36,7 @@ fn context(bytes: &[u8]) -> Context {
     serde_json::from_slice(bytes).expect("context parses")
 }
 
-fn assert_matches(output: &Option<Scoreboard>, expected: &[u8]) {
+fn assert_matches(output: Option<&Scoreboard>, expected: &[u8]) {
     let expected: serde_json::Value = serde_json::from_slice(expected).unwrap();
     let value = serde_json::to_value(output).unwrap();
     assert_eq!(value, expected, "canonical JSON differs");
@@ -92,11 +92,11 @@ fn analyze(bytes: &[u8], context_bytes: &[u8]) -> Option<Scoreboard> {
 #[test]
 fn tl_1080p_and_xlg_720p_match_expected() {
     assert_matches(
-        &analyze(&image_bytes("tl-g2-r6.png"), TL_CONTEXT),
+        analyze(&image_bytes("tl-g2-r6.png"), TL_CONTEXT).as_ref(),
         TL_EXPECTED,
     );
     assert_matches(
-        &analyze(&image_bytes("xlg-kc-r19.jpg"), XLG_CONTEXT),
+        analyze(&image_bytes("xlg-kc-r19.jpg"), XLG_CONTEXT).as_ref(),
         XLG_EXPECTED,
     );
 }
@@ -111,7 +111,7 @@ fn tl_downscaled_to_720p_matches_expected() {
         let frame = Frame::from_rgb_image(&small);
         let mut reader = Reader::new(2).unwrap();
         let scoreboard = reader.analyze(&frame, &context(TL_CONTEXT)).unwrap();
-        assert_matches(&scoreboard, TL_EXPECTED);
+        assert_matches(scoreboard.as_ref(), TL_EXPECTED);
     }
 }
 

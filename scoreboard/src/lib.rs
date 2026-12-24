@@ -8,7 +8,15 @@
 //!
 //! See `docs/scoreboard-native.md` in the repository root for the measurements and rules.
 
-pub mod ctc;
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
+mod ctc;
 pub mod geometry;
 mod model;
 pub mod reader;
@@ -100,15 +108,15 @@ impl From<rten::RunError> for Error {
     }
 }
 
-/// Debug logging, enabled with `VBT_SCOREBOARD_DEBUG=1`; always to stderr.
-pub(crate) fn debug_enabled() -> bool {
+/// Whether `VBT_SCOREBOARD_DEBUG=1` asks for the readers' debug lines.
+pub fn debug_enabled() -> bool {
     std::env::var_os("VBT_SCOREBOARD_DEBUG").is_some_and(|v| v != "0")
 }
 
 macro_rules! dlog {
     ($($arg:tt)*) => {
         if $crate::debug_enabled() {
-            eprintln!("vbt-scoreboard: {}", format_args!($($arg)*));
+            tracing::debug!($($arg)*);
         }
     };
 }

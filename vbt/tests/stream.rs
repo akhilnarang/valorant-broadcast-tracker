@@ -39,8 +39,8 @@ fn test_source_pool_benches_and_recovers() {
 fn test_teams_match_binds_by_code() {
     let case = |wanted: &[&str], got: &[&str]| {
         (
-            wanted.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            got.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            wanted.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            got.iter().map(ToString::to_string).collect::<Vec<_>>(),
         )
     };
     let (w, g) = case(&["LOUD", "EDG"], &["LOUD", "EDG"]);
@@ -133,6 +133,7 @@ fn test_failed_stream_open_records_stream_failed() {
     let original = std::env::var_os("PATH");
     let empty = std::env::temp_dir().join(format!("vbt-empty-path-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
+    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::set_var("PATH", &empty);
     }
@@ -195,6 +196,7 @@ fn test_failed_stream_open_records_stream_failed() {
         "ledger kinds = {kinds:?}, want a connect attempt followed by its failure"
     );
 
+    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         match original {
             Some(path) => std::env::set_var("PATH", path),
@@ -284,6 +286,7 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         ),
     );
     let original = std::env::var_os("PATH");
+    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::set_var("PATH", &dir);
         std::env::set_var(API_VARIABLE, format!("http://{address}"));
@@ -330,6 +333,7 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         );
         runs.push((std::fs::read_to_string(&fed).unwrap(), kinds));
     }
+    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::remove_var(API_VARIABLE);
         match original {
@@ -524,6 +528,7 @@ fn test_cancel_reaps_blocked_children() {
         );
     }
     let original = std::env::var_os("PATH");
+    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::set_var("PATH", &dir);
     }
@@ -580,6 +585,7 @@ fn test_cancel_reaps_blocked_children() {
         }
         std::fs::remove_file(&pid_file).unwrap();
     }
+    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         match original {
             Some(path) => std::env::set_var("PATH", path),

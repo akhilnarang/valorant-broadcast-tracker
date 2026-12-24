@@ -33,5 +33,5 @@ pub const TEAM_LEFT: Rect = Rect::new(730, 8, 780, 36);
 /// The right team tag plate, at 1920x1080.
 pub const TEAM_RIGHT: Rect = Rect::new(1130, 8, 1200, 36);
 
-/// "CURRENT: <MAP>" at 720p, in absolute pixels.
+/// `CURRENT: <MAP>` at 720p, in absolute pixels.
 pub const MAP_STRIP: Rect = Rect::new(0, 0, MAP_STRIP_WIDTH, 18);

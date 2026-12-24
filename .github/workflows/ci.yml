@@ -1,0 +1,55 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The branch itself, not GitHub's merge commit, and its history, for the commit rules.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The image has the rest of what check.sh needs: git, python3, curl, zstd, a C compiler
+      # and rustup.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.11.32
+          enable-cache: false
+
+      - run: rustup toolchain install
+
+      # It does not keep the workspace's own build output, so scoreboard/build.rs downloads the
+      # model on every run, which proves that the asset host still serves the pinned file.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            testdata/.fetched
+            testdata/frames
+            testdata/teamplates
+            scoreboard/testdata/*.jpg
+            scoreboard/testdata/*.png
+          key: testdata-${{ hashFiles('scripts/fetch-testdata.sh') }}
+
+      - run: scripts/check.sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}

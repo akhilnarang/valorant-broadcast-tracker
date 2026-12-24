@@ -55,7 +55,7 @@ pub enum Outcome {
     Failed,
 }
 
-/// Reads the [`ROWS`] of exactly one RGB24 frame into `buf`, which is empty or the last
+/// Reads the `ROWS` of exactly one RGB24 frame into `buf`, which is empty or the last
 /// frame's. The other rows are black. A short read means the stream ended.
 pub fn read_frame(reader: &mut impl Read, mut buf: Vec<u8>) -> io::Result<Frame> {
     if buf.is_empty() {
@@ -130,7 +130,10 @@ pub fn open_stream(runtime: &Handle, url: &str) -> io::Result<Connection> {
 
 /// Starts the decode of a file. A transport stream is thinned like the live one.
 fn open_file(path: &str) -> io::Result<(Child, ChildStdout)> {
-    if !path.ends_with(".ts") {
+    if path
+        .rsplit_once('.')
+        .is_none_or(|(_, extension)| extension != "ts")
+    {
         return spawn_decoder(&["-i", path], Stdio::null());
     }
     let file = File::open(path)?;
@@ -362,7 +365,7 @@ pub fn replay(cancel: &CancellationFlag, tracker: &mut Tracker, path: &str) -> i
                 tracing::info!(frames = second, error = %error, "replay read ended");
                 break;
             }
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
