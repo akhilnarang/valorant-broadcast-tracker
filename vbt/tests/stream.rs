@@ -16,6 +16,11 @@ use vbt_vision::templates::Templates;
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// A parameter set that declares 9 pictures a second: 18 fields.
+const SET: [u8; 20] = [
+    0, 0, 1, 0x67, 66, 0, 30, 0xda, 0x72, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3, 1, 0x28,
+];
+
 #[test]
 fn test_source_pool_benches_and_recovers() {
     let mut pool = SourcePool::new(&["a".to_string(), "b".to_string()]);
@@ -217,7 +222,11 @@ fn test_failed_stream_open_records_stream_failed() {
 /// playlist without streamlink (including from `#EXT-X-MEDIA` names, spaced attributes, and
 /// skipping portrait variants), prefer `live` over smaller transcodes, report a 404 channel
 /// as offline without calling streamlink, and still get there through streamlink when Twitch
-/// refuses the token or the page is not Twitch's.
+/// refuses the token or the page is not Twitch's. Of a low-latency stream ffmpeg must get no
+/// picture that a frame at each keyframe and one a second later do not need, also after many
+/// groups of 2.002 s. A keyframe of over 64 KB must get one more still there, without which
+/// ffmpeg held it back for 0.14 to 0.6 s. Another stream must keep its frames: with those, its
+/// scores would come 0.5 s later.
 #[test]
 fn test_live_feeds_broadcast_segments_without_ads() {
     const LIVE: &str = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n\
@@ -226,6 +235,29 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         #EXT-X-MAP:URI=\"header\"\n\
         #EXT-X-PROGRAM-DATE-TIME:2026-12-23T20:00:00Z\n\
         #EXTINF:0.250,live\n1\n#EXTINF:0.250,live\n2\n#EXTINF:0.250,\n3\n#EXTINF:0.250,live\n4\n";
+    const CLIP: &str = "#EXTM3U\n#EXTINF:14.014,live\nclip\n#EXT-X-ENDLIST\n";
+    // In groups of 2.002 s, every picture a reference.
+    const GROUP: u8 = 18;
+    const PICTURES: u8 = 7 * GROUP;
+    // From here on the parameter set lets stills be made, and the keyframes are over 64 KB.
+    const STILLS: u8 = 3 * GROUP;
+    let mut clip = Vec::new();
+    for at in 0..PICTURES {
+        let unit = if at % GROUP == 0 { 0x65 } else { 0x41 };
+        let long = unit == 0x65 && at >= STILLS;
+        let time = 900_000 + 10_010 * u32::from(at);
+        let mut data = vec![0, 0, 0, 1, 9, 0xf0];
+        if long {
+            data.extend(SET);
+        }
+        data.extend([0, 0, 1, unit, at, at]);
+        clip.extend(transport_packet(time, time, &data));
+        if long {
+            let mut rest = [0xff; 188];
+            rest[..4].copy_from_slice(&[0x47, 0x01, 0x01, 0x10]);
+            clip.extend(rest.repeat(360));
+        }
+    }
     let _guard = ENV_LOCK.lock().unwrap();
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
@@ -331,6 +363,11 @@ fn test_live_feeds_broadcast_segments_without_ads() {
                     #EXT-X-MAP:URI=\"header2\"\n#EXTINF:0.250,live\n2\n#EXT-X-ENDLIST\n"
                         .into(),
                 ),
+                "/clip.m3u8" => ("200 OK", CLIP.into()),
+                "/low-latency.m3u8" => (
+                    "200 OK",
+                    format!("{CLIP}#EXT-X-TWITCH-PREFETCH:missing\n").into(),
+                ),
                 "/5p" => {
                     client
                         .write_all(
@@ -340,6 +377,7 @@ fn test_live_feeds_broadcast_segments_without_ads() {
                     continue;
                 }
                 "/5" => ("200 OK", b"/5p".to_vec()),
+                "/clip" => ("200 OK", clip.clone()),
                 "/missing" => ("404 Not Found", Vec::new()),
                 segment => ("200 OK", segment.into()),
             };
@@ -385,17 +423,31 @@ fn test_live_feeds_broadcast_segments_without_ads() {
     const MEDIA_PAGE: &str = "https://www.twitch.tv/media";
     const OFFLINE_PAGE: &str = "https://www.twitch.tv/offline";
     const OTHER_PAGE: &str = "https://example.invalid/live";
-    for (page, with_streamlink, expected) in [
-        (PAGE, false, b"/header/2/4/5p/6".as_slice()),
-        (PAGE, true, b"/header/2/4/5p/6".as_slice()),
-        (SOURCE_PAGE, false, b"/last".as_slice()),
-        (MEDIA_PAGE, false, b"/header/1".as_slice()),
-        (OTHER_PAGE, true, b"/header/2/4/5p/6".as_slice()),
-        (OFFLINE_PAGE, false, b"".as_slice()),
+    // The frames show the pictures 4 and 13 of a group of the clip, or 0 and 9. Two more push
+    // out each, or two stills, and three stills a keyframe of over 64 KB.
+    for (page, resolved, expected, passed) in [
+        (PAGE, None, b"/header/2/4/5p/6".as_slice(), None),
+        (PAGE, Some("live"), b"/header/2/4/5p/6".as_slice(), None),
+        (SOURCE_PAGE, None, b"/last".as_slice(), None),
+        (MEDIA_PAGE, None, b"/header/1".as_slice(), None),
+        (
+            OTHER_PAGE,
+            Some("live"),
+            b"/header/2/4/5p/6".as_slice(),
+            None,
+        ),
+        (OFFLINE_PAGE, None, b"".as_slice(), None),
+        (OTHER_PAGE, Some("clip"), b"".as_slice(), Some((16, 16))),
+        (
+            OTHER_PAGE,
+            Some("low-latency"),
+            b"".as_slice(),
+            Some((12, 20)),
+        ),
     ] {
         std::fs::write(&fed, b"").unwrap();
-        if with_streamlink {
-            let answer = format!(r#"{{"type":"hls","url":"http://{address}/live.m3u8"}}"#);
+        if let Some(name) = resolved {
+            let answer = format!(r#"{{"type":"hls","url":"http://{address}/{name}.m3u8"}}"#);
             program(&dir, "streamlink", &format!("echo '{answer}'"));
         } else {
             let _ = std::fs::remove_file(dir.join("streamlink"));
@@ -421,7 +473,7 @@ fn test_live_feeds_broadcast_segments_without_ads() {
                 cancel.store(kind == "stream_failed", Ordering::SeqCst);
             },
         );
-        runs.push((std::fs::read(&fed).unwrap(), kinds, expected));
+        runs.push((std::fs::read(&fed).unwrap(), kinds, expected, passed));
     }
     // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
@@ -437,9 +489,28 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         retry_gap >= Duration::from_millis(200),
         "playlist 500 retried after {retry_gap:?}, expected RETRY backoff"
     );
-    assert_eq!(loads.get(), 6, "a stream was read without the readers");
-    for (read, kinds, expected) in runs {
-        assert_eq!(read, expected);
+    assert_eq!(loads.get(), 8, "a stream was read without the readers");
+    for (read, kinds, expected, passed) in runs {
+        if let Some((passed, stills)) = passed {
+            let pictures: Vec<u8> = read
+                .windows(6)
+                .filter(|w| w[..3] == [0, 0, 1] && [0x65, 0x41].contains(&w[3]) && w[4] == w[5])
+                .map(|w| w[4])
+                .collect();
+            // The end of the stream passes on the rest.
+            let needed = |at: &u8| {
+                let passed = if *at < STILLS { passed } else { passed - 2 };
+                at % GROUP < passed || *at >= PICTURES - GROUP
+            };
+            let wanted: Vec<u8> = (0..PICTURES).filter(needed).collect();
+            assert_eq!(pictures, wanted);
+            assert_eq!(
+                read.windows(4).filter(|w| *w == [0, 0, 1, 9]).count() - pictures.len(),
+                stills
+            );
+        } else {
+            assert_eq!(read, expected);
+        }
         // The stream ended while the match was still live.
         assert_eq!(kinds, ["stream_connect", "stream_failed"]);
     }
@@ -614,10 +685,6 @@ fn transport_packet(pts: u32, dts: u32, data: &[u8]) -> Vec<u8> {
     packet
 }
 
-/// A baseline 720p parameter set that declares pictures of `10_000` ticks: 18 fields a second.
-const SET: [u8; 20] = [
-    0, 0, 1, 0x67, 66, 0, 30, 0xda, 0x72, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3, 1, 0x28,
-];
 /// The part of `SET` that says how large the pictures are, for 1080p.
 const LARGE: [u8; 4] = [0x01, 0xe0, 0x08, 0x92];
 /// High-profile 720p parameter set with a scaling matrix, 9 pictures a second.

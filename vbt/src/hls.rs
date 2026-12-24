@@ -234,9 +234,12 @@ async fn read(source: &str, decoder: &mut Decoder) -> io::Result<bool> {
     let write = async {
         let mut next = 0_u128;
         let mut partial: Option<(u64, usize)> = None;
-        while let Some((sequence, map, prefetch, url)) = unread.recv().await {
+        while let Some((sequence, map, low_latency, prefetch, url)) = unread.recv().await {
             if u128::from(sequence) < next {
                 continue;
+            }
+            if next == 0 && partial.is_none() {
+                decoder.thinner.anchor = low_latency;
             }
             if let Some(map) = map {
                 match decoder.map.as_ref() {
@@ -514,7 +517,7 @@ async fn follow(
     client: &Client,
     url: &Url,
     mut first: Option<Fetched>,
-    listed: Sender<(u64, Option<Url>, bool, Url)>,
+    listed: Sender<(u64, Option<Url>, bool, bool, Url)>,
 ) -> io::Result<bool> {
     let mut finished: Option<u128> = None;
     let mut prefetched: Option<u128> = None;
@@ -537,6 +540,8 @@ async fn follow(
             Ok((base, playlist)) => {
                 let ended = playlist.ended;
                 let start = u128::from(playlist.start());
+                // One that is an ad counts too, since a connection can begin in a break.
+                let low_latency = playlist.segments.iter().any(|segment| segment.prefetch);
                 for segment in playlist.segments {
                     let next = if segment.prefetch {
                         &mut prefetched
@@ -562,6 +567,7 @@ async fn follow(
                         let listing = (
                             segment.sequence,
                             map,
+                            low_latency,
                             segment.prefetch,
                             address(&segment.uri)?,
                         );
