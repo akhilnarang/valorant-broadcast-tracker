@@ -1,13 +1,14 @@
 //! The §3.3 pipeline: presence gate, chunked inference batches, accept rules, assembly.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use ort::session::Session;
 use vbt_vision::frame::Frame;
 use vbt_vision::plates::{PlateReader, PlateScore};
 
 use crate::ctc::{self, Best};
 use crate::geometry;
+use crate::model::Model;
 use crate::schema::{Context, PlayerOut, Scoreboard, TeamOut};
 use crate::tensor::{Batch, Crop, timesteps};
 use crate::{Error, dlog};
@@ -56,11 +57,9 @@ pub struct Decision {
     pub margin: f64,
 }
 
-/// The standalone reader: model session, class list, plate classifier, and last frame's log.
+/// The standalone reader: recognition model, plate classifier, and last frame's log.
 pub struct Reader {
-    session: Session,
-    classes: Vec<char>,
-    index: HashMap<char, usize>,
+    model: Arc<Model>,
     plates: PlateReader,
     mode: BatchMode,
     decisions: Vec<Decision>,
@@ -74,12 +73,8 @@ impl Reader {
 
     /// Loads the reader with an explicit batching mode.
     pub fn with_mode(threads: usize, mode: BatchMode) -> Result<Reader, Error> {
-        let mut session = crate::model::session(threads)?;
-        let (classes, index) = crate::model::classes(&mut session)?;
         Ok(Reader {
-            session,
-            classes,
-            index,
+            model: Model::shared(threads)?,
             plates: PlateReader::new()?,
             mode,
             decisions: Vec::new(),
@@ -99,15 +94,14 @@ impl Reader {
             return Ok(None);
         }
         let Reader {
-            session,
-            classes,
-            index,
+            model,
             plates,
             mode,
             decisions,
         } = self;
         let mode = *mode;
-        let class_count = classes.len();
+        let class_count = model.classes.len();
+        let index = &model.index;
 
         // Team scores come from the logistic-regression plates, not the model.
         let left_score = plates.score(&frame.crop(geometry::SCORE_LEFT));
@@ -138,7 +132,7 @@ impl Reader {
         let tag_lexicon = vec![ctx.teams[0].tag.clone(), ctx.teams[1].tag.clone()];
         let mut header_best: Vec<Option<Best>> = vec![None; 3];
         run_group(
-            session,
+            model,
             mode,
             &header,
             HEADER_W,
@@ -248,7 +242,7 @@ impl Reader {
         }
         let mut name_best: Vec<Option<Best>> = vec![None; 10];
         run_group(
-            session,
+            model,
             mode,
             &name_crops,
             NAMES_W,
@@ -334,7 +328,7 @@ impl Reader {
         let numbers: Vec<String> = (0..100).map(|n| n.to_string()).collect();
         let mut cell_best: Vec<Option<Best>> = vec![None; 30];
         run_group(
-            session,
+            model,
             mode,
             &cell_crops,
             CELLS_W,
@@ -476,7 +470,7 @@ fn record(decisions: &mut Vec<Decision>, decision: Decision) {
 /// batches of at most `chunk` samples. The batch is widened to fit the widest crop, so
 /// no crop is truncated.
 fn run_group<F>(
-    session: &mut Session,
+    model: &Model,
     mode: BatchMode,
     crops: &[Crop],
     nominal_w: usize,
@@ -492,7 +486,7 @@ where
         let mut base = 0usize;
         for group in crops.chunks(chunk) {
             let batch = Batch::new(group, width);
-            run_batch(session, &batch, |i, probs, t| {
+            run_batch(model, &batch, |i, probs, t| {
                 score_one(base + i, probs, t.min(timesteps(widths[base + i])))
             })?;
             base += group.len();
@@ -501,18 +495,18 @@ where
     }
     for (i, crop) in crops.iter().enumerate() {
         let batch = Batch::new(std::slice::from_ref(crop), crop.width);
-        run_batch(session, &batch, |_, probs, t| {
+        run_batch(model, &batch, |_, probs, t| {
             score_one(i, probs, t.min(timesteps(widths[i])))
         })?;
     }
     Ok(())
 }
 
-fn run_batch<F>(session: &mut Session, batch: &Batch, mut per_crop: F) -> Result<(), Error>
+fn run_batch<F>(model: &Model, batch: &Batch, mut per_crop: F) -> Result<(), Error>
 where
     F: FnMut(usize, &[f32], usize),
 {
-    let (data, t, c) = crate::model::run(session, batch.n, batch.w, &batch.data)?;
+    let (data, t, c) = model.run(batch.n, batch.w, &batch.data)?;
     for i in 0..batch.n {
         per_crop(i, &data[i * t * c..(i + 1) * t * c], t);
     }

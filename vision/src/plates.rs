@@ -59,15 +59,15 @@ impl Lr {
         })
     }
 
-    /// Softmax of the class logits for one feature vector, shifted by the largest logit
+    /// Softmax of the class logits for one glyph canvas, shifted by the largest logit
     /// before `exp` so it cannot overflow.
-    pub fn probabilities(&self, x: &[f64]) -> Vec<f64> {
+    pub fn probabilities(&self, x: &[u8]) -> Vec<f64> {
         let mut logits = vec![0f64; self.classes.len()];
         let mut best = f64::NEG_INFINITY;
         for (c, logit) in logits.iter_mut().enumerate() {
             let mut sum = self.intercept[c];
             for (i, v) in x.iter().enumerate() {
-                sum += self.coef[c][i] * v;
+                sum += self.coef[c][i] * (*v as f64 / 255.0);
             }
             *logit = sum;
             if sum > best {
@@ -348,8 +348,8 @@ fn split_touching(mask: &[u8], w: usize, b: Rect) -> Vec<Rect> {
     ]
 }
 
-/// Centres a glyph on a square canvas at template size, scaled to 0-1 row-major.
-pub fn canvas(gray: &[u8], w: usize, b: Rect) -> Option<Vec<f64>> {
+/// Centres a glyph on a square canvas at template size, row-major.
+pub fn canvas(gray: &[u8], w: usize, b: Rect) -> Option<Vec<u8>> {
     let gw = (b.right - b.left).max(0) as usize;
     let gh = (b.bottom - b.top).max(0) as usize;
     if gw == 0 || gh == 0 {
@@ -365,15 +365,14 @@ pub fn canvas(gray: &[u8], w: usize, b: Rect) -> Option<Vec<f64>> {
             canvas[(off_y + y) * side + off_x + x] = v;
         }
     }
-    let resized = resize_gray(
+    Some(resize_gray(
         &canvas,
         side,
         side,
         GLYPH_WIDTH,
         GLYPH_HEIGHT,
         Filter::Lanczos,
-    );
-    Some(resized.iter().map(|v| *v as f64 / 255.0).collect())
+    ))
 }
 
 fn median_int(values: &[usize]) -> f64 {
@@ -398,7 +397,7 @@ mod tests {
     fn lr_parses_and_softmaxes() {
         let lr = Lr::parse(crate::DIGITS_LR_BYTES).unwrap();
         assert_eq!(lr.classes.len(), 10);
-        let probs = lr.probabilities(&vec![0.0; 24 * 32]);
+        let probs = lr.probabilities(&[0; 24 * 32]);
         assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-9);
     }
 

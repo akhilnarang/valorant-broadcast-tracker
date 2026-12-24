@@ -3,7 +3,7 @@
 //! Set `VBT_SCOREBOARD_MODEL` to the absolute path of a local copy to skip the download. Otherwise the model
 //! is downloaded once and kept in `OUT_DIR`. Either way its sha256 must match.
 
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process::Command};
 
 const URL: &str = "https://files.akhilnarang.dev/cdn/valorant/ocr/v1/PP-OCRv6_rec_pruned.onnx";
 const SHA256: &str = "8c857f945502eab54827376bee605c81e01faccbc269538ab3d096a8764500fc";
@@ -30,14 +30,17 @@ fn main() {
 }
 
 fn download() -> Vec<u8> {
-    ureq::get(URL)
-        .call()
-        .and_then(|response| response.into_body().read_to_vec())
-        .unwrap_or_else(|e| {
-            panic!(
-                "download {URL}: {e}; set VBT_SCOREBOARD_MODEL to the absolute path of a local copy"
-            )
-        })
+    let curl = Command::new("curl")
+        .args(["-fsSL", "--retry", "3", URL])
+        .output()
+        .unwrap_or_else(|e| panic!("run curl: {e}"));
+    if !curl.status.success() {
+        panic!(
+            "download {URL}: {}; set VBT_SCOREBOARD_MODEL to the absolute path of a local copy",
+            String::from_utf8_lossy(&curl.stderr).trim()
+        );
+    }
+    curl.stdout
 }
 
 fn sha256(bytes: &[u8]) -> String {

@@ -12,14 +12,15 @@ default-run = "vbt"
 [dependencies]
 vbt-vision = { path = "../vision" }
 vbt-scoreboard = { path = "../scoreboard", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "process", "io-util"] }
 reqwest = { version = "0.12.23", default-features = false, features = ["rustls-tls", "json"] }
 clap = { version = "4", features = ["derive"] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 getrandom = "0.3"
+memchr = "2"
 base64 = "0.22"
-time = { version = "0.3", features = ["formatting", "macros"] }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 serde.workspace = true
 serde_json.workspace = true
 image.workspace = true
@@ -27,10 +28,6 @@ image.workspace = true
 [features]
 default = ["scoreboard"]
 scoreboard = ["dep:vbt-scoreboard"]
-
-[dev-dependencies]
-# The ledger tests parse the RFC 3339 `at` key.
-time = { version = "0.3", features = ["parsing"] }
 
 [[bin]]
 name = "vbt"

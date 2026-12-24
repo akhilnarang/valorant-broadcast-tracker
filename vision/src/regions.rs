@@ -1,4 +1,5 @@
-//! The hand-measured broadcast boxes, at 1920x1080.
+//! The hand-measured broadcast boxes, at 1920x1080. The decode only passes on the rows they
+//! need (`ROWS` in `vbt/src/stream.rs`), so a box outside those reads as black.
 
 pub use crate::frame::{REFERENCE_WIDTH, Rect};
 

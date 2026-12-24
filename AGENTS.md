@@ -6,7 +6,7 @@
   failure that has actually happened.
 - Keep each crate to its job: `vision/` holds stateless pixel readers, `scoreboard/` holds
   the ONNX model readers behind `vbt`'s `scoreboard` feature, and `vbt/` holds I/O
-  (`stream`, `riot`, `context`, `push`, `ledger`) and the state machine (`tracker/`).
+  (`stream`, `hls`, `riot`, `context`, `push`, `ledger`) and the state machine (`tracker/`).
 - Give repeated string literals a const, as `tracker::kind` does for ledger kinds.
 - Inline single-use bindings.
 - Fix clippy findings instead of adding `#[allow]`.

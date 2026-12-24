@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn width_formula_matches_model() {
-        // Measured with onnxruntime on this model: T(300) = 37, T(64) = 8, T(312) = 39.
+        // Measured on this model: T(300) = 37, T(64) = 8, T(312) = 39.
         assert_eq!(timesteps(300), 37);
         assert_eq!(timesteps(64), 8);
         assert_eq!(timesteps(312), 39);

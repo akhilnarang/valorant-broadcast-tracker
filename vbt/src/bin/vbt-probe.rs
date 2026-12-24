@@ -7,12 +7,11 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 use clap::Parser;
 use serde_json::json;
 
-use vbt::stream::{DECODE_VF, read_frame};
+use vbt::stream::{open_file, read_frame};
 use vbt_vision::frame::Frame;
 use vbt_vision::recognizer::Recognizer;
 use vbt_vision::templates::Templates;
@@ -83,35 +82,15 @@ fn run(args: Args) -> Result<(), String> {
     let Some(video) = &args.video else {
         return Err("--rgb or --video is required".to_string());
     };
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-            &video.display().to_string(),
-            "-an",
-            "-vf",
-            DECODE_VF,
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("ffmpeg: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
+    let (mut decoder, mut frames) =
+        open_file(&video.display().to_string()).map_err(|e| format!("ffmpeg: {e}"))?;
     let name = video
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut second = 0i64;
-    while let Ok(frame) = read_frame(&mut stdout) {
+    let mut buf = Vec::new();
+    while let Ok(frame) = read_frame(&mut frames, buf) {
         print_line(
             &name,
             second,
@@ -121,9 +100,10 @@ fn run(args: Args) -> Result<(), String> {
             tags.as_deref(),
             codes.as_deref(),
         )?;
+        buf = frame.pix;
         second += 1;
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = decoder.wait().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(format!("ffmpeg exited with {status}"));
     }

@@ -4,7 +4,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::cancel::{CancellationFlag, sleep_cancelled};
 use crate::push::{Context, Pusher};
 use crate::riot::LiveRiot;
 use crate::tracker::MapOrder;
@@ -121,14 +120,13 @@ pub fn teams_match(wanted: &[String], got: &[String]) -> bool {
         .all(|code| known.contains(&code.trim().to_lowercase()))
 }
 
-/// Refreshes the video context every minute while Riot lists a live match.
-pub async fn watch_context(cancel: CancellationFlag, source: Arc<ContextSource>, riot: LiveRiot) {
+/// Refreshes the video context every minute while Riot lists a live match, until the
+/// runtime drops the task.
+pub async fn watch_context(source: Arc<ContextSource>, riot: LiveRiot) {
     let mut last_match = String::new();
     let mut last_fetch: Option<Instant> = None;
     loop {
-        if sleep_cancelled(&cancel, CONTEXT_POLL).await {
-            return;
-        }
+        tokio::time::sleep(CONTEXT_POLL).await;
         let match_id = riot.match_id();
         if !riot.live_now() || match_id.is_empty() {
             continue;
