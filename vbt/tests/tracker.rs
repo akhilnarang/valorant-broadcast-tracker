@@ -5,9 +5,12 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
 
 use common::*;
-use vbt::tracker::{MapRun, Pause, Score, ScoreMap, Sides, Status, TAG_REFUSALS, TagReader, Team};
+use vbt::tracker::{
+    Contender, MapRun, Pause, Score, ScoreMap, Sides, Status, TAG_REFUSALS, TagReader, Team,
+};
 use vbt_vision::frame::Frame;
 use vbt_vision::learned::{Crops, KEEP};
 use vbt_vision::recognizer::PauseRead;
@@ -1623,11 +1626,14 @@ fn test_pause_keeps_the_map_healthy_and_suppresses_pending_end() {
         tracker.pause.is_some(),
         "pause cleared on the first HUD frame"
     );
+    let published = || publisher.get().scores.last().unwrap().pause.clone();
+    assert_eq!(published(), "tech_pause", "the body lost the pause early");
     tracker.step(204, &hud_frame);
     assert!(
         tracker.pause.is_none(),
         "want it cleared after two HUD frames"
     );
+    assert_eq!(published(), "", "the body kept the pause");
     {
         let events = events.lock().unwrap();
         let found = events.iter().any(|event| {
@@ -1642,6 +1648,97 @@ fn test_pause_keeps_the_map_healthy_and_suppresses_pending_end() {
     tracker.step(301, &pause_frame);
     let pause = tracker.pause.as_ref().expect("second pause confirmed");
     assert_eq!(pause.since, 300);
+}
+
+// The backend counts on the README's push contract for when it is written to and when the
+// score it holds is doubtful. A refused write must not be repeated on every frame.
+#[test]
+fn test_publication_rules() {
+    let run = MapRun {
+        name: "Ascent".into(),
+        match_id: "match".into(),
+        map_number: 1,
+        left_code: "LOUD".into(),
+        right_code: "EDG".into(),
+        score: Score { left: 5, right: 3 },
+        last_read_second: 100,
+        ..Default::default()
+    };
+    // `reads` reads since 100 that agree on 7-3.
+    let doubted = |reads| MapRun {
+        contender: Some(Contender {
+            first: Score { left: 7, right: 3 },
+            latest: Score { left: 7, right: 3 },
+            since: 100,
+            opened: 100,
+            last_second: 100,
+            reads,
+            advances: 0,
+            paused_at_start: 0,
+        }),
+        ..run.clone()
+    };
+    let held = MapRun {
+        held: Some((100, run.score_by_code())),
+        ..run.clone()
+    };
+    let ended = MapRun {
+        ended: true,
+        ..run.clone()
+    };
+    let reversed = MapRun {
+        reversal_since: Some(100),
+        ..run.clone()
+    };
+    for (name, changed, paused, second, status) in [
+        ("90 s unread", run.clone(), false, 190, Status::Ok),
+        ("91 s unread", run.clone(), false, 191, Status::Error),
+        ("91 s unread in a pause", run.clone(), true, 191, Status::Ok),
+        ("doubted for 19 s", doubted(3), false, 119, Status::Ok),
+        ("doubted for 20 s", doubted(3), false, 120, Status::Error),
+        ("doubted by two reads", doubted(2), false, 120, Status::Ok),
+        ("doubted in a pause", doubted(3), true, 120, Status::Error),
+        ("held in a pause", held, true, 101, Status::Error),
+        ("ended in a pause", ended, true, 101, Status::Error),
+        ("reversed in a pause", reversed, true, 101, Status::Error),
+    ] {
+        let (mut tracker, _) = test_tracker();
+        let publisher = FakePublisher::new(true);
+        tracker.publish = Some(Box::new(publisher.clone()));
+        let index = set_active(&mut tracker, run.clone());
+        tracker.publish_run(index, 100);
+        tracker.maps[index] = changed;
+        tracker.pause = paused.then(|| Pause {
+            kind: "tech_pause".into(),
+            reason: String::new(),
+            since: 100,
+        });
+        tracker.publish_run(index, second);
+        let state = publisher.get();
+        assert_eq!(state.scores[0].status, Status::Ok, "{name}: before");
+        assert_eq!(state.scores.last().unwrap().status, status, "{name}");
+    }
+
+    for refuses in [false, true] {
+        let (mut tracker, _) = test_tracker();
+        let publisher = FakePublisher::new(true);
+        publisher.get().refuses = refuses;
+        tracker.publish = Some(Box::new(publisher.clone()));
+        let (clock, start) = (publisher.clone(), Instant::now());
+        tracker.now = Box::new(move || {
+            start + Duration::from_secs(clock.get().current_second.unsigned_abs())
+        });
+        let index = set_active(&mut tracker, run.clone());
+        for second in 100..=160 {
+            publisher.get().current_second = second;
+            tracker.publish_run(index, second);
+        }
+        assert_eq!(
+            publisher.get().seconds,
+            [100, 130, 160],
+            "refused writes: {refuses}"
+        );
+    }
 }
 
 #[test]
@@ -2702,7 +2799,8 @@ fn test_riot_game_number_beats_a_repeated_strip_name() {
 // started: a match-point map was resynced to the next map's 1-0 (G2-MIBR, 120), and
 // after an ended map the next one went untracked and every later map was numbered one
 // low (SRG-KRU 168, M8-KRU 174). A changed strip must start game N+1 on its own sides,
-// closing a match-point map as a next_map end first.
+// closing a match-point map as a next_map end first. Riot's late credit corrects that end
+// when it names the other team, and must not count the map twice when it names the same one.
 #[test]
 fn test_changed_strip_starts_the_next_game_while_riot_lags() {
     let cases = [
@@ -2713,10 +2811,20 @@ fn test_changed_strip_starts_the_next_game_while_riot_lags() {
                 right: 12,
             },
             false,
+            "LOUD",
         ),
-        ("ended", Score { left: 13, right: 5 }, true),
+        (
+            "confirmed guess",
+            Score {
+                left: 11,
+                right: 12,
+            },
+            false,
+            "EDG",
+        ),
+        ("ended", Score { left: 13, right: 5 }, true, ""),
     ];
-    for (name, score, ended) in cases {
+    for (name, score, ended, credited) in cases {
         let (mut tracker, riot) = test_tracker();
         {
             let mut state = riot.get();
@@ -2790,16 +2898,33 @@ fn test_changed_strip_starts_the_next_game_while_riot_lags() {
             );
             let end_score = end.score.clone();
             drop(events);
-            // M8-KRU 174 Sunset shape: the leader on 12 lost the map. Riot's late credit
-            // for game 1 corrects the guess and moves the series credit.
+            // Riot's late credit for game 1.
             {
                 let mut state = riot.get();
                 state.states =
                     BTreeMap::from([(1, "completed".to_string()), (2, "inProgress".to_string())]);
-                state.wins = ScoreMap::from([("LOUD".to_string(), 1)]);
+                state.wins = ScoreMap::from([(credited.to_string(), 1)]);
             }
             tracker.step(15, &frame);
             let events = captured.lock().unwrap();
+            assert_eq!(
+                (
+                    tracker.series_wins["match"].get("LOUD"),
+                    tracker.series_wins["match"].get("EDG")
+                ),
+                if credited == "LOUD" {
+                    (Some(&1), Some(&0))
+                } else {
+                    (Some(&0), Some(&1))
+                },
+                "{name}: the series credit is not {credited}'s"
+            );
+            if credited == "EDG" {
+                let ends = events.iter().filter(|event| event.kind == "map_end");
+                assert_eq!(ends.count(), 1, "the map ended twice: {events:?}");
+                continue;
+            }
+            // M8-KRU 174 Sunset shape: the leader on 12 lost the map.
             let corrected = events.last().expect("no correction");
             assert_eq!(
                 (
@@ -2815,14 +2940,6 @@ fn test_changed_strip_starts_the_next_game_while_riot_lags() {
             assert_eq!(
                 corrected.score, end_score,
                 "the correction changed the score"
-            );
-            assert_eq!(
-                (
-                    tracker.series_wins["match"].get("LOUD"),
-                    tracker.series_wins["match"].get("EDG")
-                ),
-                (Some(&1), Some(&0)),
-                "the series credit did not move"
             );
         }
     }
@@ -2948,6 +3065,15 @@ fn test_late_cut_closes_the_map_without_a_winner_and_starts_the_next_veto_map() 
             true,
             true,
         ),
+        // Riot credits the leader on 12, so the hidden round is known and filled in.
+        (
+            Score {
+                left: 12,
+                right: 11,
+            },
+            true,
+            true,
+        ),
         (Score { left: 6, right: 5 }, false, false),
     ] {
         let (mut tracker, riot) = test_tracker();
@@ -3006,6 +3132,7 @@ fn test_late_cut_closes_the_map_without_a_winner_and_starts_the_next_veto_map() 
             ("Lotus", 2, "MIBR")
         );
         assert_eq!(ends.len(), 1, "{events:?}");
+        let exact = score.left == 12;
         assert_eq!(
             (
                 ends[0].map_number,
@@ -3013,12 +3140,12 @@ fn test_late_cut_closes_the_map_without_a_winner_and_starts_the_next_veto_map() 
                 ends[0].source.as_str(),
                 ends[0].exact
             ),
-            (1, if credited { "G2" } else { "" }, "next_map", Some(false))
+            (1, if credited { "G2" } else { "" }, "next_map", Some(exact))
         );
         assert_eq!(
             ends[0].score,
             Some(ScoreMap::from([
-                ("G2".to_string(), score.left),
+                ("G2".to_string(), score.left + i32::from(exact)),
                 ("MIBR".to_string(), score.right)
             ]))
         );
