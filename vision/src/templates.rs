@@ -26,10 +26,21 @@ impl Default for Read {
     }
 }
 
+/// How far to shift a canvas down and right, wrapped around: not at all, then by one pixel.
+/// Each shift has its reverse here too.
+const SHIFTS: [(i64, i64); 7] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1)];
+
 /// Holds every digit template with the digit it shows.
 #[derive(Debug, Clone, Default)]
 pub struct Templates {
-    templates: Vec<(u8, Canvas)>,
+    templates: Vec<Template>,
+}
+
+#[derive(Debug, Clone)]
+struct Template {
+    digit: u8,
+    base: Canvas,
+    scaled: [Canvas; 2],
 }
 
 /// A template or glyph canvas, with the parts of a correlation that depend on it alone.
@@ -130,14 +141,16 @@ impl Templates {
             let Some(pixels) = canvas(&gray, f.w, b) else {
                 return Read::default();
             };
-            let glyph = Canvas::new(pixels);
+            // A shifted glyph scores as the template shifted the other way would, and holding
+            // those templates would take 1 MB.
+            let glyphs = SHIFTS.map(|by| Canvas::new(shift(&pixels, by)));
             let mut best: BTreeMap<u8, f64> = BTreeMap::new();
-            for (digit, template) in &self.templates {
-                let score = template.correlate(&glyph);
-                let entry = best.entry(*digit).or_insert(f64::NEG_INFINITY);
-                if score > *entry {
-                    *entry = score;
-                }
+            for template in &self.templates {
+                let entry = best.entry(template.digit).or_insert(f64::NEG_INFINITY);
+                let shifts = glyphs.iter().map(|glyph| template.base.correlate(glyph));
+                let scales = template.scaled.iter();
+                let scales = scales.map(|scaled| scaled.correlate(&glyphs[0]));
+                *entry = shifts.chain(scales).fold(*entry, f64::max);
             }
             let mut ranked: Vec<(f64, u8)> = best.into_iter().map(|(d, s)| (s, d)).collect();
             ranked.sort_by(|a, b| {
@@ -172,11 +185,11 @@ fn build_templates(mut entries: Vec<GlyphEntry>) -> Result<Templates, Error> {
     for entry in entries {
         let base =
             decode_glyph(&entry.data).map_err(|e| Error::Assets(format!("{}: {e}", entry.name)))?;
-        for variant in variants(&base) {
-            templates
-                .templates
-                .push((entry.digit, Canvas::new(variant)));
-        }
+        templates.templates.push(Template {
+            digit: entry.digit,
+            scaled: [0.92, 1.08].map(|by| Canvas::new(scale(&base, by))),
+            base: Canvas::new(base),
+        });
     }
     Ok(templates)
 }
@@ -198,32 +211,31 @@ fn decode_glyph(data: &[u8]) -> Result<Vec<u8>, Error> {
         .collect())
 }
 
-/// The base glyph with six one-pixel wrap-around shifts and two 8% scalings, each
-/// row-major.
-fn variants(base: &[u8]) -> Vec<Vec<u8>> {
-    let (w, h) = (GLYPH_WIDTH as i64, GLYPH_HEIGHT as i64);
-    // The base glyph with each output pixel taken from the row and column given for it.
-    let pick = |row: &dyn Fn(i64) -> i64, col: &dyn Fn(i64) -> i64| -> Vec<u8> {
-        let cols: Vec<i64> = (0..w).map(col).collect();
-        (0..h)
-            .map(|y| row(y) * w)
-            .flat_map(|start| cols.iter().map(move |x| base[(start + x) as usize]))
-            .collect()
+fn shift(canvas: &[u8], (dy, dx): (i64, i64)) -> Vec<u8> {
+    pick(
+        canvas,
+        |y, h| (y + dy).rem_euclid(h),
+        |x, w| (x + dx).rem_euclid(w),
+    )
+}
+
+fn scale(canvas: &[u8], by: f64) -> Vec<u8> {
+    let scaled = |i: i64, size: i64| {
+        let half = size as f64 / 2.0;
+        (((i as f64 - half) / by + half) as i64).clamp(0, size - 1)
     };
-    let mut out = vec![base.to_vec()];
-    for (dy, dx) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1)] {
-        out.push(pick(&|y| (y + dy).rem_euclid(h), &|x| {
-            (x + dx).rem_euclid(w)
-        }));
-    }
-    for scale in [0.92f64, 1.08] {
-        let scaled = |i: i64, size: i64| {
-            let half = size as f64 / 2.0;
-            (((i as f64 - half) / scale + half) as i64).clamp(0, size - 1)
-        };
-        out.push(pick(&|y| scaled(y, h), &|x| scaled(x, w)));
-    }
-    out
+    pick(canvas, scaled, scaled)
+}
+
+/// The canvas with each output pixel taken from the row and column given for its own and the
+/// canvas's size.
+fn pick(canvas: &[u8], row: impl Fn(i64, i64) -> i64, col: impl Fn(i64, i64) -> i64) -> Vec<u8> {
+    let (w, h) = (GLYPH_WIDTH as i64, GLYPH_HEIGHT as i64);
+    let cols: Vec<i64> = (0..w).map(|x| col(x, w)).collect();
+    (0..h)
+        .map(|y| row(y, h) * w)
+        .flat_map(|start| cols.iter().map(move |x| canvas[(start + x) as usize]))
+        .collect()
 }
 
 /// The length of a vector of `n` integers after subtracting their mean, from their sum
