@@ -231,7 +231,6 @@ async fn read(source: &str, decoder: &mut Decoder) -> io::Result<bool> {
             }
             if next == 0 {
                 decoder.thinner.anchor = low_latency;
-                decoder.thinner.hls = true;
             }
             if let Some(map) = map
                 && decoder.map.as_ref() != Some(&map)

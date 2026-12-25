@@ -501,14 +501,10 @@ fn transport_packet(pts: u32, dts: u32, data: &[u8]) -> Vec<u8> {
     packet
 }
 
-/// ffmpeg must get every picture a frame of the full decode is made from, whole: the picks
-/// (here 4, 13, 22 and 31), one of them a non-reference picture (13), and the references
-/// before them. Stills must follow each pick, or ffmpeg would hold it back. A PES packet starts
-/// with the end of the picture before, and bytes are missing from one, after which the frames
-/// must go on. So must they when the timestamps jump, as where ads were skipped, by the picture
-/// length that the stream declares, and when a keyframe has a PTS before its DTS.
-#[test]
-fn test_replay_thins_to_the_pictures_the_frames_need() {
+/// Replays a clip of two groups and returns the number of stills that ffmpeg gets, the pictures by
+/// their order of showing, and whether it had to wait a second for some. It gives no frames.
+/// `size` is the part of the parameter set that says how large the pictures are.
+fn replay_thinned(size: &[u8]) -> (usize, Vec<u8>, bool) {
     const GROUP: u8 = 20;
     // 9 pictures per second.
     const STEP: u32 = 10_000;
@@ -528,7 +524,7 @@ fn test_replay_thins_to_the_pictures_the_frames_need() {
         let mut data = std::mem::replace(&mut tail, vec![shown; 2]);
         data.extend([0, 0, 0, 1, 9, 0xf0]);
         if at % GROUP == 0 {
-            data.extend(SET);
+            data.extend([&SET[..8], size, &SET[9..]].concat());
         }
         data.extend([0, 0, 1, unit, shown, shown]);
         let start = 900_000 + JUMP * u32::from(at / 8);
@@ -544,13 +540,18 @@ fn test_replay_thins_to_the_pictures_the_frames_need() {
         } else {
             &packet
         });
+        // 8 KB more, so that the clip is not read as a whole.
+        for _ in 0..44 {
+            clip.extend([0x47, 0x01, 0x01, 0x10]);
+            clip.extend([shown; 184]);
+        }
     }
     clip.extend(transport_packet(0, 0, &tail));
 
     let dir = std::env::temp_dir().join(format!("vbt-thin-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("clip.ts"), clip).unwrap();
-    program(&dir, "ffmpeg", "exec /bin/cat > fed");
+    program(&dir, "ffmpeg", ": > begun\nexec /bin/cat > fed");
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_vbt"))
         .args(["--file", "clip.ts"])
         .current_dir(&dir)
@@ -559,6 +560,8 @@ fn test_replay_thins_to_the_pictures_the_frames_need() {
         .status()
         .unwrap();
     let fed = std::fs::read(dir.join("fed")).unwrap();
+    let [begun, ended] =
+        ["begun", "fed"].map(|name| dir.join(name).metadata().unwrap().modified().unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(status.success());
     let pictures: Vec<u8> = fed
@@ -566,15 +569,49 @@ fn test_replay_thins_to_the_pictures_the_frames_need() {
         .filter(|w| w[..3] == [0, 0, 1] && w[4..] == [w[4]; 4])
         .map(|w| w[4])
         .collect();
-    assert_eq!(
+    (
+        fed.windows(4).filter(|w| *w == [0, 0, 1, 9]).count() - pictures.len(),
         pictures,
-        [
-            0, 2, 4, 6, 8, 10, 12, 14, 13, 20, 22, 24, 26, 28, 30, 32, 31, 34, 36, 38, 39
-        ]
-    );
+        ended.duration_since(begun).unwrap() >= Duration::from_secs(1),
+    )
+}
+
+/// ffmpeg must get every picture a frame of the full decode is made from, whole: the picks
+/// (here 4, 13, 22 and 31), one of them a non-reference picture (13), and the references
+/// before them. Stills must follow each pick, or ffmpeg would hold it back. A PES packet starts
+/// with the end of the picture before, and bytes are missing from one, after which the frames
+/// must go on. So must they when the timestamps jump, as where ads were skipped, by the picture
+/// length that the stream declares, and when a keyframe has a PTS before its DTS. A stream too
+/// large for stills must have the first keyframe picked and the pictures whole seconds after it
+/// (0, 9, 18, 27 and 36): with the other picks, vbt and ffmpeg took 52.7 % of the CPU time for a
+/// 1080p60 recording that they took before streams were thinned. ffmpeg must also not get the
+/// pictures of further frames before vbt has a frame: it decoded ahead, so that the replay peaked
+/// at 55 to 58 MB, above half of the memory from before.
+#[test]
+fn test_replay_thins_to_the_pictures_the_frames_need() {
     // Four stills each after 4 and 22, and three after 13 and 31, which follow 14 and 32.
-    let delimiters = fed.windows(4).filter(|w| *w == [0, 0, 1, 9]).count();
-    assert_eq!(delimiters - pictures.len(), 14);
+    assert_eq!(
+        replay_thinned(&SET[8..9]),
+        (
+            14,
+            vec![
+                0, 2, 4, 6, 8, 10, 12, 14, 13, 20, 22, 24, 26, 28, 30, 32, 31, 34, 36, 38, 39,
+            ],
+            false
+        )
+    );
+    // The size of 1080p.
+    assert_eq!(
+        replay_thinned(&[0x01, 0xe0, 0x08, 0x92]),
+        (
+            0,
+            vec![
+                0, 2, 4, 6, 8, 10, 9, 12, 14, 16, 18, 20, 22, 24, 26, 28, 27, 30, 32, 34, 36, 38,
+                39,
+            ],
+            true
+        )
+    );
 }
 
 /// Children that never write must still be killed and reaped promptly on cancellation (the
