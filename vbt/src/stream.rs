@@ -25,9 +25,10 @@ use crate::tracker::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, Tracker, kind};
 /// `start_time` repeats the first picture for the seconds before it. By default ffmpeg has
 /// frames for those seconds only when there is audio, and they show the first pick. `untile`
 /// cuts each frame into strips, and `select` passes on [`ROWS`]. ffmpeg queues up to eight of
-/// its outputs, which are far less than eight frames this way.
+/// its outputs, which are far less than eight frames this way. It also holds on to its last
+/// output, and a strip that is not a `copy` keeps its whole frame.
 const DECODE_VF: &str = "fps=1:start_time=0,scale=WIDTH:HEIGHT:flags=fast_bilinear,format=rgb24,\
-    untile=1xSTRIPS,select='lt(mod(n,STRIPS),2)+between(mod(n,STRIPS),6,7)+gte(mod(n,STRIPS),21)'";
+    untile=1xSTRIPS,select='lt(mod(n,STRIPS),2)+between(mod(n,STRIPS),6,7)+gte(mod(n,STRIPS),21)',copy";
 const STRIPS: usize = 30;
 /// The rows of a strip.
 const STRIP: usize = FRAME_HEIGHT / STRIPS;
