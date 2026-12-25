@@ -5,7 +5,8 @@
 //! three things can go: the non-reference pictures `fps=1` does not pick, the pictures
 //! between the last pick before a keyframe and that keyframe, and every other stream. ffmpeg
 //! then decodes 12 of 30 pictures a second on the VCT channel, and at least three quarters of
-//! them on channels without non-reference pictures.
+//! them on channels without non-reference pictures. With low latency these are 9 of 30 and
+//! about half ([`Thinner::anchor`]).
 //!
 //! ffmpeg lets go of a pick only when it has later pictures. It gets small ones made here, so
 //! that it need not decode real ones for that or wait for them.
@@ -40,6 +41,10 @@ const MAX_DELAY: i64 = 30 * CLOCK;
 const AFTER: i64 = 4;
 /// The same for a stream that shows its pictures in the order they come.
 const AFTER_IN_ORDER: i64 = 2;
+/// How long before the end of a frame's second an anchored keyframe is shown: half a picture at
+/// 60 fps, so that the picture after it comes too late for the frame. A keyframe after the end
+/// would leave the frame to the picture before it, for which ffmpeg decodes the whole group.
+const BEFORE_END: i64 = CLOCK / 120;
 /// How much to hold back for one write to ffmpeg, which it would otherwise wake up for with
 /// every picture of a low-latency stream.
 const BATCH: usize = 1 << 16;
@@ -92,6 +97,19 @@ struct Picture {
 #[derive(Default)]
 pub struct Thinner {
     kind: Kind,
+    /// Whether to move the pictures in time so that ffmpeg picks the keyframes.
+    ///
+    /// ffmpeg decodes from a keyframe up to the last pick before the next one. It counts the
+    /// time from the first picture and rounds it to the nearest second, so in groups of 2 s it
+    /// picks the pictures at 0.5 and 1.5 s. An anchored stream has it pick those at 0 and 1 s,
+    /// which takes a third less decoding. For that, all pictures after the first keyframe are
+    /// moved by the same time. Later keyframes correct it by up to half a picture at 60 fps,
+    /// which repeats and drops no frame: the groups of a 29.97 fps stream last 2.002 s and would
+    /// otherwise move away from the picks. A keyframe further off changes nothing.
+    ///
+    /// This is for low-latency streams. In others a segment comes as a whole, and a score that
+    /// changes in its last second would wait for the next one. A replay keeps its frames.
+    pub anchor: bool,
     /// Bytes not read yet: the start of a packet, or all of them while the kind is unknown.
     input: Vec<u8>,
     /// The times in the last PES packet that has any.
@@ -119,6 +137,8 @@ pub struct Thinner {
     after: i64,
     /// When the last picture passed on is decoded, and the number of the one after it.
     passed: (i64, u64),
+    /// Whether the last picture written is too long for its PES packet to tell its length.
+    long: bool,
     output: Vec<u8>,
     /// Packets passed on, which their continuity counters go by.
     packets: usize,
@@ -249,8 +269,15 @@ impl Thinner {
             // Every picture before it is shown before it.
             self.pick(shown);
             self.pictures.clear();
+            let first = self.keyframe == 0;
             self.interval = shown - self.keyframe;
             self.keyframe = shown;
+            // This one stays, since ffmpeg counts from it when it is the first picture.
+            let shift = self.end - BEFORE_END - shown;
+            if self.anchor && (first || shift.abs() < BEFORE_END) {
+                self.keyframe += shift;
+                self.decoded = self.decoded.map(|(last, clock)| (last, clock + shift));
+            }
         }
         // The next frame needs the pictures before one that comes too late for it.
         if shown >= self.end {
@@ -344,6 +371,10 @@ impl Thinner {
         if !replaced {
             return;
         }
+        // ffmpeg ends a picture of unknown length at the next one, which it then holds back.
+        if self.anchor && self.long {
+            after += 1;
+        }
         let (decoded, number) = self.passed;
         for shown in self.end..self.end + after {
             let still = self.sequence.still(number, order + 1);
@@ -356,6 +387,7 @@ impl Thinner {
     fn write(&mut self, picture: &[u8], pts: i64, dts: i64) {
         // With its length known, ffmpeg does not wait for the next picture to end this one.
         let length = u16::try_from(picture.len() + 13).unwrap_or(0).to_be_bytes();
+        self.long = length == [0, 0];
         let mut pes = vec![0, 0, 1, 0xe0, length[0], length[1], 0x84, 0xc0, 10];
         pes.extend(ticks(3, pts));
         pes.extend(ticks(1, dts));
