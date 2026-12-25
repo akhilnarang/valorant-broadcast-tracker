@@ -225,8 +225,10 @@ fn test_failed_stream_open_records_stream_failed() {
 /// refuses the token or the page is not Twitch's. Of a low-latency stream ffmpeg must get no
 /// picture that a frame at each keyframe and one a second later do not need, also after many
 /// groups of 2.002 s. A keyframe of over 64 KB must get one more still there, without which
-/// ffmpeg held it back for 0.14 to 0.6 s. Another stream must keep its frames: with those, its
-/// scores would come 0.5 s later.
+/// ffmpeg held it back for 0.14 to 0.6 s. An ordinary stream above 720p must get the same
+/// frames: with its own, vbt and ffmpeg took 56.8 % of the CPU time at 1080p60 that they took
+/// before streams were thinned, and 44.1 % with low latency. One with stills must keep its
+/// frames: with the others, its scores would come 0.5 s later.
 #[test]
 fn test_live_feeds_broadcast_segments_without_ads() {
     const LIVE: &str = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n\
@@ -235,20 +237,27 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         #EXT-X-MAP:URI=\"header\"\n\
         #EXT-X-PROGRAM-DATE-TIME:2026-12-23T20:00:00Z\n\
         #EXTINF:0.250,live\n1\n#EXTINF:0.250,live\n2\n#EXTINF:0.250,\n3\n#EXTINF:0.250,live\n4\n";
-    const CLIP: &str = "#EXTM3U\n#EXTINF:14.014,live\nclip\n#EXT-X-ENDLIST\n";
+    const LARGE: &str = "#EXTM3U\n#EXTINF:6.006,live\nlarge\n";
+    const SMALL: &str = "#EXTINF:8.008,live\nsmall\n#EXT-X-ENDLIST\n";
     // In groups of 2.002 s, every picture a reference.
     const GROUP: u8 = 18;
     const PICTURES: u8 = 7 * GROUP;
-    // From here on the parameter set lets stills be made, and the keyframes are over 64 KB.
+    // From here on, in the segment of small pictures, the parameter set lets stills be made, and
+    // the keyframes are over 64 KB.
     const STILLS: u8 = 3 * GROUP;
-    let mut clip = Vec::new();
+    let [mut large, mut small] = [Vec::new(), Vec::new()];
     for at in 0..PICTURES {
+        let clip = if at < STILLS { &mut large } else { &mut small };
         let unit = if at % GROUP == 0 { 0x65 } else { 0x41 };
         let long = unit == 0x65 && at >= STILLS;
         let time = 900_000 + 10_010 * u32::from(at);
         let mut data = vec![0, 0, 0, 1, 9, 0xf0];
-        if long {
-            data.extend(SET);
+        if unit == 0x65 {
+            if at < STILLS {
+                data.extend([&SET[..8], &self::LARGE, &SET[9..]].concat());
+            } else {
+                data.extend(SET);
+            }
         }
         data.extend([0, 0, 1, unit, at, at]);
         clip.extend(transport_packet(time, time, &data));
@@ -363,10 +372,11 @@ fn test_live_feeds_broadcast_segments_without_ads() {
                     #EXT-X-MAP:URI=\"header2\"\n#EXTINF:0.250,live\n2\n#EXT-X-ENDLIST\n"
                         .into(),
                 ),
-                "/clip.m3u8" => ("200 OK", CLIP.into()),
+                "/large.m3u8" => ("200 OK", format!("{LARGE}#EXT-X-ENDLIST\n").into()),
+                "/small.m3u8" => ("200 OK", SMALL.into()),
                 "/low-latency.m3u8" => (
                     "200 OK",
-                    format!("{CLIP}#EXT-X-TWITCH-PREFETCH:missing\n").into(),
+                    format!("{LARGE}{SMALL}#EXT-X-TWITCH-PREFETCH:missing\n").into(),
                 ),
                 "/5p" => {
                     client
@@ -377,7 +387,8 @@ fn test_live_feeds_broadcast_segments_without_ads() {
                     continue;
                 }
                 "/5" => ("200 OK", b"/5p".to_vec()),
-                "/clip" => ("200 OK", clip.clone()),
+                "/large" => ("200 OK", large.clone()),
+                "/small" => ("200 OK", small.clone()),
                 "/missing" => ("404 Not Found", Vec::new()),
                 segment => ("200 OK", segment.into()),
             };
@@ -423,8 +434,8 @@ fn test_live_feeds_broadcast_segments_without_ads() {
     const MEDIA_PAGE: &str = "https://www.twitch.tv/media";
     const OFFLINE_PAGE: &str = "https://www.twitch.tv/offline";
     const OTHER_PAGE: &str = "https://example.invalid/live";
-    // The frames show the pictures 4 and 13 of a group of the clip, or 0 and 9. Two more push
-    // out each, or two stills, and three stills a keyframe of over 64 KB.
+    // The frames show the pictures 4 and 13 of a group, or 0 and 9. Two more push out each, or
+    // two stills, and three stills a keyframe of over 64 KB.
     for (page, resolved, expected, passed) in [
         (PAGE, None, b"/header/2/4/5p/6".as_slice(), None),
         (PAGE, Some("live"), b"/header/2/4/5p/6".as_slice(), None),
@@ -437,12 +448,23 @@ fn test_live_feeds_broadcast_segments_without_ads() {
             None,
         ),
         (OFFLINE_PAGE, None, b"".as_slice(), None),
-        (OTHER_PAGE, Some("clip"), b"".as_slice(), Some((16, 16))),
+        (
+            OTHER_PAGE,
+            Some("small"),
+            b"".as_slice(),
+            Some((STILLS..PICTURES, 16, 16)),
+        ),
+        (
+            OTHER_PAGE,
+            Some("large"),
+            b"".as_slice(),
+            Some((0..STILLS, 12, 0)),
+        ),
         (
             OTHER_PAGE,
             Some("low-latency"),
             b"".as_slice(),
-            Some((12, 20)),
+            Some((0..PICTURES, 12, 20)),
         ),
     ] {
         std::fs::write(&fed, b"").unwrap();
@@ -489,9 +511,9 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         retry_gap >= Duration::from_millis(200),
         "playlist 500 retried after {retry_gap:?}, expected RETRY backoff"
     );
-    assert_eq!(loads.get(), 8, "a stream was read without the readers");
+    assert_eq!(loads.get(), 9, "a stream was read without the readers");
     for (read, kinds, expected, passed) in runs {
-        if let Some((passed, stills)) = passed {
+        if let Some((sent, passed, stills)) = passed {
             let pictures: Vec<u8> = read
                 .windows(6)
                 .filter(|w| w[..3] == [0, 0, 1] && [0x65, 0x41].contains(&w[3]) && w[4] == w[5])
@@ -500,9 +522,9 @@ fn test_live_feeds_broadcast_segments_without_ads() {
             // The end of the stream passes on the rest.
             let needed = |at: &u8| {
                 let passed = if *at < STILLS { passed } else { passed - 2 };
-                at % GROUP < passed || *at >= PICTURES - GROUP
+                at % GROUP < passed || *at >= sent.end - GROUP
             };
-            let wanted: Vec<u8> = (0..PICTURES).filter(needed).collect();
+            let wanted: Vec<u8> = sent.clone().filter(needed).collect();
             assert_eq!(pictures, wanted);
             assert_eq!(
                 read.windows(4).filter(|w| *w == [0, 0, 1, 9]).count() - pictures.len(),
@@ -708,6 +730,11 @@ const HIGH_SCALING: [u8; 25] = [
     0, 0, 1, 0x67, 100, 0, 31, 0xad, 0x84, 0x40, 0x74, 0x02, 0x80, 0x2d, 0xd0, 0x80, 0, 0, 3, 0,
     0x80, 0, 0, 9, 0x40,
 ];
+/// High-profile 720p interlaced parameter set (`frame_mbs_only_flag = 0`), 9 pictures a second.
+const INTERLACED: [u8; 23] = [
+    0, 0, 1, 0x67, 100, 0, 31, 0xac, 0xe8, 0x05, 0x00, 0x5a, 0x50, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 9,
+    0x40,
+];
 
 /// Runs `vbt --file` against a mock ffmpeg that captures the thinned bytes.
 fn run_thin_replay(clip: &[u8]) -> Vec<u8> {
@@ -845,6 +872,17 @@ fn test_replay_thins_to_the_pictures_the_frames_need() {
         replay_thinned(&HIGH_SCALING),
         (18, small_expected),
         "High-profile 720p with SPS scaling matrix must still make stills"
+    );
+    assert_eq!(
+        replay_thinned(&INTERLACED),
+        (
+            0,
+            vec![
+                0, 2, 4, 6, 8, 10, 12, 14, 13, 16, 18, 20, 22, 24, 26, 28, 30, 32, 31, 34, 36, 38,
+                39, 40,
+            ],
+        ),
+        "interlaced 720p must make no stills and stay unanchored"
     );
 
     // Negative output timestamps (PTS = DTS - 2s and repeated -50ms DTS steps at t = 10h) must

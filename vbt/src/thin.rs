@@ -6,7 +6,8 @@
 //! between the last pick before a keyframe and that keyframe, and every other stream. ffmpeg
 //! then decodes 12 of 30 pictures a second on the VCT channel, and at least three quarters of
 //! them on channels without non-reference pictures. With low latency these are 9 of 30 and
-//! about half ([`Thinner::anchor`]).
+//! about half ([`Thinner::anchor`]), and also about half above 720p when the stream is read from
+//! a playlist ([`Thinner::anchor_large`]).
 //!
 //! ffmpeg lets go of a pick only when it has later pictures. It gets small ones made here, so
 //! that it need not decode real ones for that or wait for them.
@@ -112,6 +113,10 @@ pub struct Thinner {
     /// This is for low-latency streams. In others a segment comes as a whole, and a score that
     /// changes in its last second would wait for the next one. A replay keeps its frames.
     pub anchor: bool,
+    /// Whether to anchor streams whose pictures are larger than `MOST_BLOCKS` (above 720p, where
+    /// no stills are made). Live without low latency, a change is then seen 0.5 s later on
+    /// average.
+    pub anchor_large: bool,
     /// Bytes not read yet: the start of a packet, or all of them while the kind is unknown.
     input: Vec<u8>,
     /// Bytes of a video PES header that started in an earlier transport packet.
@@ -243,6 +248,10 @@ impl Thinner {
         self.output
     }
 
+    fn anchored(&self) -> bool {
+        self.anchor || self.anchor_large && self.sequence.large
+    }
+
     /// Times the next picture, and passes on the frames that it comes too late for.
     fn start_picture(&mut self) {
         let (pts, dts) = self.latest;
@@ -305,7 +314,7 @@ impl Thinner {
             self.pick(shown);
             self.pictures.clear();
         }
-        let was_anchored = self.anchor;
+        let was_anchored = self.anchored();
         // The stills for that pick are made with the parameter set before.
         if let Some(sequence) = sequence {
             self.sequence = sequence;
@@ -320,7 +329,8 @@ impl Thinner {
             self.keyframe = shown;
             // This one stays, since ffmpeg counts from it when it is the first picture.
             let shift = self.end - BEFORE_END - shown;
-            if self.anchor && (first || shift.abs() < BEFORE_END) {
+            // The first keyframe brings the parameter set, which tells whether there are stills.
+            if self.anchored() && (first || shift.abs() < BEFORE_END) {
                 self.keyframe += shift;
                 self.decoded = self
                     .decoded
@@ -603,6 +613,8 @@ struct Sequence {
     /// How many blocks a still repeats, or zero where stills are not made: the pictures can
     /// be fields, their order is told in a rare way, or they are too large.
     blocks: u64,
+    /// Whether the pictures are larger than `MOST_BLOCKS`.
+    large: bool,
     /// Whether ffmpeg has the parameter set of the stills.
     told: bool,
 }
@@ -660,9 +672,10 @@ impl Sequence {
         set.read(1)?;
         // The size, fields and cropping.
         let blocks = (set.up_to(1023)? + 1) * (set.up_to(1023)? + 1);
+        self.large = blocks > MOST_BLOCKS;
         if !set.flag()? {
             set.read(1)?;
-        } else if order != 1 && blocks <= MOST_BLOCKS {
+        } else if order != 1 && !self.large {
             self.blocks = blocks;
         }
         set.read(1)?;
