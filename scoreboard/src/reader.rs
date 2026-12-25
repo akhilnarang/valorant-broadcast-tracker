@@ -487,7 +487,7 @@ where
         for group in crops.chunks(chunk) {
             let batch = Batch::new(group, width);
             run_batch(model, &batch, |i, probs, t| {
-                score_one(base + i, probs, t.min(timesteps(widths[base + i])))
+                score_one(base + i, probs, t.min(timesteps(widths[base + i])));
             })?;
             base += group.len();
         }
@@ -496,7 +496,7 @@ where
     for (i, crop) in crops.iter().enumerate() {
         let batch = Batch::new(std::slice::from_ref(crop), crop.width);
         run_batch(model, &batch, |_, probs, t| {
-            score_one(i, probs, t.min(timesteps(widths[i])))
+            score_one(i, probs, t.min(timesteps(widths[i])));
         })?;
     }
     Ok(())

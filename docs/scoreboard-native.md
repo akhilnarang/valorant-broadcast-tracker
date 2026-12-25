@@ -249,6 +249,8 @@ rten-tensor = "0.24"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 ```
 
 ```
@@ -360,8 +362,7 @@ Corpus: 4152 real 720p frames from the 22 Aug - 16 Oct 2026 broadcasts. 48 of th
 repository fixtures (the synthetic `strip-unknown-splint.png` below is not counted), 130
 are Haven frames, 3797 are harvest frames of Split, Sunset, Breeze, Summit and Ascent, and
 186 are sparse samples. Measured against the template asset
-`assets/recognizer/strip_templates.json` sha256
-`59afea8c4c50c4f95b20fe4bd5ed61a7ae5fceaeae86c526ce3cc8c0260b003c` and model
+`assets/recognizer/strip_templates.json` and model
 `PP-OCRv6_rec_pruned.onnx` sha256
 `8c857f945502eab54827376bee605c81e01faccbc269538ab3d096a8764500fc`; the reads were produced
 by a probe over the same code as the tests.

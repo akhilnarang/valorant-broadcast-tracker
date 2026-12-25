@@ -36,3 +36,6 @@ path = "src/main.rs"
 [[bin]]
 name = "vbt-probe"
 path = "src/bin/vbt-probe.rs"
+
+[lints]
+workspace = true

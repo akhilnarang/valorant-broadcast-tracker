@@ -80,11 +80,11 @@ pub fn event_record(event: &Event) -> Map<String, Value> {
         );
         record.insert(
             "left_score".into(),
-            event.left_score.map(|v| json!(v)).unwrap_or(Value::Null),
+            event.left_score.map_or(Value::Null, |v| json!(v)),
         );
         record.insert(
             "right_score".into(),
-            event.right_score.map(|v| json!(v)).unwrap_or(Value::Null),
+            event.right_score.map_or(Value::Null, |v| json!(v)),
         );
         record.insert("video_score".into(), json!(event.video_score));
     }

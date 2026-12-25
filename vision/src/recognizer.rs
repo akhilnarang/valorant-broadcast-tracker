@@ -175,11 +175,11 @@ impl Recognizer {
     pub fn pause(&self, header: &Frame, card: &Frame) -> (PauseRead, bool) {
         let mut best = -2.0f64;
         let mut second = -2.0f64;
-        let mut best_idx: Option<usize> = None;
+        let mut best_phrase = None;
         let mut scored = false;
         let masks =
             [header, card].map(|crop| Image::new(crop.bright_mask(PAUSE_MASK_LEVEL), crop.w, 255));
-        for (i, phrase) in self.pauses.iter().enumerate() {
+        for phrase in &self.pauses {
             if phrase.rows.is_empty() || phrase.rows[0].is_empty() {
                 continue;
             }
@@ -192,7 +192,7 @@ impl Recognizer {
             if score > best {
                 second = best;
                 best = score;
-                best_idx = Some(i);
+                best_phrase = Some(phrase);
             } else if score > second {
                 second = score;
             }
@@ -200,7 +200,9 @@ impl Recognizer {
         if !scored {
             return (PauseRead::default(), false);
         }
-        if best < PAUSE_THRESHOLD || best - second < PAUSE_MARGIN {
+        let Some(phrase) =
+            best_phrase.filter(|_| best >= PAUSE_THRESHOLD && best - second >= PAUSE_MARGIN)
+        else {
             return (
                 PauseRead {
                     kind: String::new(),
@@ -209,8 +211,7 @@ impl Recognizer {
                 },
                 false,
             );
-        }
-        let phrase = &self.pauses[best_idx.unwrap()];
+        };
         (
             PauseRead {
                 kind: phrase.kind.clone(),

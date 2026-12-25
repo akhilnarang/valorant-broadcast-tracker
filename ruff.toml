@@ -1,0 +1,2 @@
+[lint]
+select = ["B", "C4", "E4", "E7", "E9", "F", "I", "PTH", "RUF", "SIM", "UP", "W"]
