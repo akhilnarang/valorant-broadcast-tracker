@@ -116,7 +116,7 @@ pub fn spawn_decoder(input: &[&str], stdin: Stdio) -> io::Result<(Child, ChildSt
 fn spawn_piped_decoder() -> io::Result<(Child, ChildStdin, ChildStdout)> {
     // Before its first frame ffmpeg by default looks at 5 s of pictures, which a thinned
     // stream takes longer to fill, and it keeps room for 5 MB of them. The video of a stream
-    // that is not thinned has to start within that too.
+    // that is not thinned has to start within that too, or there are no frames.
     let input = [
         "-analyzeduration",
         "1000000",

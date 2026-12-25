@@ -1,4 +1,5 @@
-//! The table's pixel boxes at 1920x1080 and the pre-inference presence gate.
+//! The table's pixel boxes at 1920x1080 and the pre-inference presence gate. The live decode
+//! only passes on `ROWS` in `vbt/src/stream.rs`, so a box outside those rows reads as black.
 
 use vbt_vision::frame::{Frame, Rect, round_half_even};
 

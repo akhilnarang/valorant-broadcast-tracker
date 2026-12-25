@@ -10,8 +10,8 @@
 //! ffmpeg lets go of a pick only when it has later pictures. It gets small ones made here, so
 //! that it need not decode real ones for that or wait for them.
 //!
-//! Frames can still differ after a break in a stream that declares no frame rate and after
-//! missing bytes, and a stream cut inside a picture can give one more.
+//! Frames can still differ after a break in a stream that declares no frame rate, and from
+//! missing bytes to the next keyframe. A stream cut inside a picture can give one more.
 
 use std::mem;
 
@@ -381,7 +381,8 @@ impl Thinner {
     }
 }
 
-/// Looks for the first video packet, which tells the codec.
+/// Looks for the first video packet, which tells the codec. Of several video streams this
+/// takes the first, and ffmpeg would take the largest.
 fn kind(input: &[u8]) -> Kind {
     if input.first().is_some_and(|byte| *byte != SYNC) {
         return Kind::Other;
@@ -552,6 +553,9 @@ impl Sequence {
     }
 
     /// Reads a slice's header: the number of the picture after it, and its place in the order.
+    /// An encoder can also restart the numbers without a keyframe (memory management control
+    /// operation 5), which this does not look for. A still right after that has a wrong
+    /// number, and frames can differ until the next keyframe.
     fn slice(&self, header: u8, unit: &[u8]) -> Option<(u64, u64)> {
         let mut slice = Bits::new(unit);
         slice.skip(3)?;
