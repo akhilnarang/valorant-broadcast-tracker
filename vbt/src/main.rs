@@ -1,6 +1,7 @@
 //! The `vbt` binary: CLI, wiring and signals. One process runs the stream decode,
 //! the tracker state machine, Riot polling, the backend context and publishing.
 
+use std::io::IsTerminal as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -106,6 +107,8 @@ fn main() -> std::process::ExitCode {
         .with_target("vbt", level);
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // Colour codes are nearly half of what the log file would hold.
+        .with_ansi(std::io::stderr().is_terminal())
         // The fmt builder's default (INFO) gates events before `Targets` is
         // consulted, so the requested level must be set here too.
         .with_max_level(level)
@@ -139,18 +142,6 @@ fn run(args: Args) -> Result<(), Exit> {
             "--map-order is replay-only; a live run takes map names from the video context",
         ));
     }
-
-    // Embedded by default, so a deployed binary needs no glyph directory.
-    let templates = match &args.glyphs {
-        Some(dir) => Templates::load_dir(Path::new(dir))
-            .map_err(|e| Exit::failed(format!("load glyph templates from {dir}: {e}")))?,
-        None => Templates::load_embedded()
-            .map_err(|e| Exit::failed(format!("load embedded glyph templates: {e}")))?,
-    };
-    let recognizer = vbt::tracker_recognizer(
-        Recognizer::new().map_err(|e| Exit::failed(format!("load recognizer: {e}")))?,
-        args.scoreboard_threads,
-    );
 
     let ledger = match &args.events_file {
         Some(path) => {
@@ -187,13 +178,7 @@ fn run(args: Args) -> Result<(), Exit> {
     };
 
     let riot_state = Arc::new(Mutex::new(RiotState::default()));
-    if !replay {
-        let base = args.riot_base.as_deref().unwrap_or(vbt::riot::API);
-        let poller = Poller::with_base_url(base, riot_state.clone())
-            .map_err(|e| Exit::failed(e.to_string()))?;
-        runtime.spawn(poller.run(cancel.clone()));
-    }
-    let live_riot = LiveRiot::from_state(riot_state);
+    let live_riot = LiveRiot::from_state(riot_state.clone());
 
     // A replay has no backend to ask for the veto, so an explicit map order stands
     // in for it and exercises the veto naming path offline. Live runs instead use
@@ -212,16 +197,12 @@ fn run(args: Args) -> Result<(), Exit> {
         None
     };
     if let Some(source) = &context_source {
-        runtime.spawn(watch_context(
-            cancel.clone(),
-            source.clone(),
-            live_riot.clone(),
-        ));
+        runtime.spawn(watch_context(source.clone(), live_riot.clone()));
     }
 
     let mut tracker = Tracker::new(
-        templates,
-        Some(recognizer),
+        Templates::default(),
+        None,
         Box::new(live_riot.clone()),
         publisher,
         map_order,
@@ -234,7 +215,6 @@ fn run(args: Args) -> Result<(), Exit> {
             Some(Crops::open(Some(Path::new(&args.tag_crops))).map_err(|e| {
                 Exit::failed(format!("load tag crops from {}: {e}", args.tag_crops))
             })?);
-        tracker.tag_reader = vbt::tag_reader(args.scoreboard_threads);
     } else {
         tracing::warn!("built without the scoreboard feature: no team tags, no mid-map joins");
     }
@@ -285,23 +265,6 @@ fn run(args: Args) -> Result<(), Exit> {
         }
     }));
 
-    // SIGINT/SIGTERM set the shared flag; every loop notices it within a slice.
-    let signal_cancel = cancel.clone();
-    runtime.spawn(async move {
-        use tokio::signal::unix::{SignalKind, signal};
-        let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
-            return;
-        };
-        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-            return;
-        };
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
-        }
-        signal_cancel.store(true, Ordering::SeqCst);
-    });
-
     let sources: Vec<String> = if args.source.is_empty() {
         stream::DEFAULT_SOURCES
             .iter()
@@ -310,9 +273,30 @@ fn run(args: Args) -> Result<(), Exit> {
     } else {
         args.source.clone()
     };
-    let file = args.file.clone();
+    // A live run loads its readers with each stream, but a bad directory ends it here.
+    let load_now = replay || args.glyphs.is_some();
+    let load = move |tracker: &mut Tracker| {
+        // Embedded by default, so a deployed binary needs no glyph directory.
+        tracker.templates = match &args.glyphs {
+            Some(dir) => Templates::load_dir(Path::new(dir))
+                .map_err(|e| format!("load glyph templates from {dir}: {e}"))?,
+            None => Templates::load_embedded()
+                .map_err(|e| format!("load embedded glyph templates: {e}"))?,
+        };
+        tracker.recognizer = Some(vbt::tracker_recognizer(
+            Recognizer::new().map_err(|e| format!("load recognizer: {e}"))?,
+            args.scoreboard_threads,
+        ));
+        tracker.tag_reader = vbt::tag_reader(args.scoreboard_threads);
+        Ok(())
+    };
+    if load_now {
+        load(&mut tracker).map_err(Exit::failed)?;
+    }
+    let file = args.file;
     let lifecycle_sink = event_sink.clone();
     let frame_cancel = cancel.clone();
+    let frame_runtime = runtime.handle().clone();
     let handle = std::thread::Builder::new()
         .name("frames".to_string())
         .spawn(move || -> Result<(), String> {
@@ -328,8 +312,10 @@ fn run(args: Args) -> Result<(), Exit> {
                     }
                 };
                 stream::live(
+                    &frame_runtime,
                     &frame_cancel,
                     &mut tracker,
+                    &load,
                     &live_riot,
                     &sources,
                     &mut lifecycle,
@@ -339,11 +325,36 @@ fn run(args: Args) -> Result<(), Exit> {
         })
         .map_err(|e| Exit::failed(format!("spawn frame thread: {e}")))?;
 
+    let frames = handle.thread().clone();
+    if !replay {
+        riot_state.lock().unwrap_or_else(|e| e.into_inner()).frames = Some(frames.clone());
+        let base = args.riot_base.as_deref().unwrap_or(vbt::riot::API);
+        let poller =
+            Poller::with_base_url(base, riot_state).map_err(|e| Exit::failed(e.to_string()))?;
+        runtime.spawn(poller.run());
+    }
+
+    // SIGINT/SIGTERM set the shared flag and wake the frame thread from its waits.
+    runtime.spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
+            return;
+        };
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        cancel.store(true, Ordering::SeqCst);
+        frames.unpark();
+    });
+
     match handle.join() {
         Ok(Ok(())) => {}
         Ok(Err(message)) => return Err(Exit::failed(message)),
         Err(_) => return Err(Exit::failed("frame thread panicked")),
     }
-    cancel.store(true, Ordering::SeqCst);
     Ok(())
 }

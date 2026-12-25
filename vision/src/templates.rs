@@ -26,11 +26,38 @@ impl Default for Read {
     }
 }
 
-/// Holds every digit template, one normalised vector per row.
+/// Holds every digit template with the digit it shows.
 #[derive(Debug, Clone, Default)]
 pub struct Templates {
-    pub vectors: Vec<Vec<f64>>,
-    pub digits: Vec<u8>,
+    templates: Vec<(u8, Canvas)>,
+}
+
+/// A template or glyph canvas, with the parts of a correlation that depend on it alone.
+#[derive(Debug, Clone)]
+struct Canvas {
+    pixels: Vec<u8>,
+    sum: i64,
+    /// The length of the 0-1 pixel vector after subtracting its mean.
+    norm: f64,
+}
+
+impl Canvas {
+    fn new(pixels: Vec<u8>) -> Canvas {
+        let sum = pixels.iter().map(|v| *v as i64).sum();
+        Canvas {
+            sum,
+            norm: deviation(sum, dot(&pixels, &pixels), pixels.len() as i64) / 255.0 + 1e-6,
+            pixels,
+        }
+    }
+
+    /// The correlation of two canvases, from the exact sum of their pixel products.
+    fn correlate(&self, other: &Canvas) -> f64 {
+        let n = self.pixels.len() as i64;
+        (n * dot(&self.pixels, &other.pixels) - self.sum * other.sum) as f64
+            / (n * 255 * 255) as f64
+            / (self.norm * other.norm)
+    }
 }
 
 struct GlyphEntry {
@@ -100,15 +127,14 @@ impl Templates {
         let mut matches = Vec::with_capacity(kept.len());
         let mut leads = Vec::with_capacity(kept.len());
         for &b in &kept {
-            let Some(vec) = canvas(&gray, f.w, b) else {
+            let Some(pixels) = canvas(&gray, f.w, b) else {
                 return Read::default();
             };
-            let vec = normalise(&vec);
+            let glyph = Canvas::new(pixels);
             let mut best: BTreeMap<u8, f64> = BTreeMap::new();
-            for (i, tv) in self.vectors.iter().enumerate() {
-                let score = dot(tv, &vec);
-                let digit = self.digits[i];
-                let entry = best.entry(digit).or_insert(f64::NEG_INFINITY);
+            for (digit, template) in &self.templates {
+                let score = template.correlate(&glyph);
+                let entry = best.entry(*digit).or_insert(f64::NEG_INFINITY);
                 if score > *entry {
                     *entry = score;
                 }
@@ -147,16 +173,17 @@ fn build_templates(mut entries: Vec<GlyphEntry>) -> Result<Templates, Error> {
         let base =
             decode_glyph(&entry.data).map_err(|e| Error::Assets(format!("{}: {e}", entry.name)))?;
         for variant in variants(&base) {
-            templates.vectors.push(normalise(&variant));
-            templates.digits.push(entry.digit);
+            templates
+                .templates
+                .push((entry.digit, Canvas::new(variant)));
         }
     }
     Ok(templates)
 }
 
-/// Reads a glyph PNG as 0-1 floats through [`rgba_luma`]. A glyph must have the
+/// Reads a glyph PNG as row-major luma through [`rgba_luma`]. A glyph must have the
 /// canvas size, since every read is scored against a canvas of that size.
-fn decode_glyph(data: &[u8]) -> Result<Vec<Vec<f64>>, Error> {
+fn decode_glyph(data: &[u8]) -> Result<Vec<u8>, Error> {
     let img = image::load_from_memory_with_format(data, image::ImageFormat::Png)?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
@@ -165,78 +192,44 @@ fn decode_glyph(data: &[u8]) -> Result<Vec<Vec<f64>>, Error> {
             "glyph is {w}x{h}, need {GLYPH_WIDTH}x{GLYPH_HEIGHT}"
         )));
     }
-    let mut rows = Vec::with_capacity(h);
-    for y in 0..h {
-        let mut row = Vec::with_capacity(w);
-        for x in 0..w {
-            let p = rgba.get_pixel(x as u32, y as u32);
-            row.push(rgba_luma(p[0], p[1], p[2], p[3]) as f64 / 255.0);
-        }
-        rows.push(row);
-    }
-    Ok(rows)
+    Ok(rgba
+        .pixels()
+        .map(|p| rgba_luma(p[0], p[1], p[2], p[3]))
+        .collect())
 }
 
 /// The base glyph with six one-pixel wrap-around shifts and two 8% scalings, each
-/// flattened row-major.
-fn variants(base: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let h = base.len();
-    let w = base[0].len();
-    let mut out = vec![flatten(base)];
-    let roll = |dy: i64, dx: i64| -> Vec<f64> {
-        let mut shifted = vec![vec![0f64; w]; h];
-        for (y, row) in shifted.iter_mut().enumerate() {
-            for (x, cell) in row.iter_mut().enumerate() {
-                let sy = (y as i64 + dy).rem_euclid(h as i64) as usize;
-                let sx = (x as i64 + dx).rem_euclid(w as i64) as usize;
-                *cell = base[sy][sx];
-            }
-        }
-        flatten(&shifted)
+/// row-major.
+fn variants(base: &[u8]) -> Vec<Vec<u8>> {
+    let (w, h) = (GLYPH_WIDTH as i64, GLYPH_HEIGHT as i64);
+    // The base glyph with each output pixel taken from the row and column given for it.
+    let pick = |row: &dyn Fn(i64) -> i64, col: &dyn Fn(i64) -> i64| -> Vec<u8> {
+        let cols: Vec<i64> = (0..w).map(col).collect();
+        (0..h)
+            .map(|y| row(y) * w)
+            .flat_map(|start| cols.iter().map(move |x| base[(start + x) as usize]))
+            .collect()
     };
+    let mut out = vec![base.to_vec()];
     for (dy, dx) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1)] {
-        out.push(roll(dy, dx));
+        out.push(pick(&|y| (y + dy).rem_euclid(h), &|x| {
+            (x + dx).rem_euclid(w)
+        }));
     }
     for scale in [0.92f64, 1.08] {
-        let mut rows = vec![0usize; h];
-        let mut cols = vec![0usize; w];
-        for (i, row) in rows.iter_mut().enumerate() {
-            *row = (((i as f64 - h as f64 / 2.0) / scale + h as f64 / 2.0) as i64)
-                .clamp(0, h as i64 - 1) as usize;
-        }
-        for (i, col) in cols.iter_mut().enumerate() {
-            *col = (((i as f64 - w as f64 / 2.0) / scale + w as f64 / 2.0) as i64)
-                .clamp(0, w as i64 - 1) as usize;
-        }
-        let mut scaled = vec![vec![0f64; w]; h];
-        for (y, row) in scaled.iter_mut().enumerate() {
-            for (x, cell) in row.iter_mut().enumerate() {
-                *cell = base[rows[y]][cols[x]];
-            }
-        }
-        out.push(flatten(&scaled));
+        let scaled = |i: i64, size: i64| {
+            let half = size as f64 / 2.0;
+            (((i as f64 - half) / scale + half) as i64).clamp(0, size - 1)
+        };
+        out.push(pick(&|y| scaled(y, h), &|x| scaled(x, w)));
     }
     out
 }
 
-pub(crate) fn flatten(matrix: &[Vec<f64>]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(matrix.len() * matrix[0].len());
-    for row in matrix {
-        out.extend_from_slice(row);
-    }
-    out
-}
-
-/// Flattens pixels to a zero-mean unit vector, so a dot product is their correlation.
-pub fn normalise(vec: &[f64]) -> Vec<f64> {
-    let mean = vec.iter().sum::<f64>() / vec.len() as f64;
-    let norm = vec
-        .iter()
-        .map(|v| (v - mean) * (v - mean))
-        .sum::<f64>()
-        .sqrt()
-        + 1e-6;
-    vec.iter().map(|v| (v - mean) / norm).collect()
+/// The length of a vector of `n` integers after subtracting their mean, from their sum
+/// and the sum of their squares.
+pub(crate) fn deviation(sum: i64, squares: i64, n: i64) -> f64 {
+    ((n * squares - sum * sum) as f64 / n as f64).sqrt()
 }
 
 fn min_slice(values: &[f64]) -> f64 {
@@ -246,10 +239,9 @@ fn min_slice(values: &[f64]) -> f64 {
     values.iter().copied().fold(f64::INFINITY, f64::min)
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut sum = 0.0;
-    for i in 0..a.len() {
-        sum += a[i] * b[i];
-    }
-    sum
+fn dot(a: &[u8], b: &[u8]) -> i64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| *a as i32 * *b as i32)
+        .sum::<i32>() as i64
 }

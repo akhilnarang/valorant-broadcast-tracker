@@ -13,9 +13,9 @@ tag crops the tracker learns while it runs.
 ## How it works
 
 ```text
-streamlink (Twitch) ─► ffmpeg 1 fps 1280x720 RGB ─► vbt ─► val-esports-backend (Unix socket)
-                                                      ▲
-                                              Riot esports API (teams, sides, map results)
+Twitch HLS ─► ffmpeg 1 fps 1280x720 RGB ─► vbt ─► val-esports-backend (Unix socket)
+                                            ▲
+                                    Riot esports API (teams, sides, map results)
 ```
 
 Every frame, vbt reads both score plates by template matching, with a small digit
@@ -25,8 +25,10 @@ teams and sides; the on-screen team tags only check that the video is this match
 strip. Tech pauses, timeouts and half-time are read from their overlays. When vbt cannot
 trust what it sees it publishes `status: error`.
 
-The stream is only opened while Riot lists a live match. `--events-file <path>` appends
-every tracked change as one JSON line, so a replay and a live run can be diffed.
+vbt finds and reads the Twitch stream itself and hands ffmpeg only the pictures a 1 fps decode
+needs. streamlink steps in where that fails, and it finds the streams of other sites. The stream
+is only opened while Riot lists a live match. `--events-file <path>` appends every tracked change as
+one JSON line, so a replay and a live run can be diffed.
 
 [docs/architecture.md](docs/architecture.md) has every rule, threshold and interface.
 [docs/shadow-audit.md](docs/shadow-audit.md) covers the read-only visual audit, and
@@ -49,8 +51,8 @@ docs/        architecture, shadow audit and scoreboard documentation
 
 ## Build and test
 
-Runs on Linux only. Needs Rust 1.89 or newer (edition 2024), and `streamlink` plus `ffmpeg`
-at runtime.
+Runs on Linux only. Needs Rust 1.89 or newer (edition 2024), and `streamlink` plus `ffmpeg` 5.1
+or newer at runtime.
 
 The test images and the scoreboard model are not in git. Both are downloaded from
 `files.akhilnarang.dev/cdn/valorant/ocr/v1/`. Fetch the images once before running the tests;
@@ -60,16 +62,16 @@ the script needs `curl`, `zstd` and `sha256sum`:
 scripts/fetch-testdata.sh                  # or: scripts/fetch-testdata.sh vbt-testdata-v1.tar.zst
 ```
 
-`scoreboard/build.rs` downloads `PP-OCRv6_rec_pruned.onnx` on the first build and checks
+`scoreboard/build.rs` downloads `PP-OCRv6_rec_pruned.onnx` with `curl` on the first build and checks
 its sha256. To skip the download, set `VBT_SCOREBOARD_MODEL` to the absolute path of a
 local copy.
 
 ```sh
-cargo test --workspace                     # scoreboard tests fetch the ORT runtime on first build
+cargo test --workspace
 cargo test -p vbt --no-default-features    # tracker only, no ONNX, no model download
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release -p vbt               # target/release/vbt
+cargo build --release -p vbt --bin vbt     # target/release/vbt
 ```
 
 ## Run

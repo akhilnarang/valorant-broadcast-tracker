@@ -10,11 +10,11 @@ publish.workspace = true
 
 [dependencies]
 vbt-vision = { path = "../vision" }
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "copy-dylibs", "api-27"] }
+rten = { version = "0.24", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.24"
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [build-dependencies]
 hmac-sha256 = "1.1"
-ureq = { version = "3.4", default-features = false, features = ["rustls"] }

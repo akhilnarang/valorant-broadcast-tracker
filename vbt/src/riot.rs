@@ -2,12 +2,12 @@
 //! holds the details the tracker reads: teams, sides per game, game states and series wins.
 
 use std::sync::{Arc, Mutex};
+use std::thread::Thread;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::cancel::{CancellationFlag, sleep_cancelled};
 use crate::tracker::{Riot as RiotSource, ScoreMap, Sides, Team};
 
 /// The persisted esports API base.
@@ -89,6 +89,8 @@ pub struct RiotState {
     pub live_now: bool,
     pub match_id: String,
     pub event: Option<MatchDetails>,
+    /// The frame thread, parked until a poll lists a live match.
+    pub frames: Option<Thread>,
 }
 
 /// The tracker's `Riot` boundary over the shared state.
@@ -265,6 +267,11 @@ impl Poller {
         let match_id = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.live_now = !matches.is_empty();
+            if state.live_now
+                && let Some(frames) = &state.frames
+            {
+                frames.unpark();
+            }
             let ids: Vec<String> = matches
                 .iter()
                 .map(|event| event.match_id())
@@ -291,15 +298,13 @@ impl Poller {
         Ok(())
     }
 
-    /// Polls first, then sleeps `POLL_INTERVAL`; exits on cancellation.
-    pub async fn run(self, cancel: CancellationFlag) {
+    /// Polls first, then sleeps `POLL_INTERVAL`, until the runtime drops the task.
+    pub async fn run(self) {
         loop {
             if let Err(error) = self.poll().await {
                 tracing::warn!(error = %error, "riot poll failed");
             }
-            if sleep_cancelled(&cancel, POLL_INTERVAL).await {
-                return;
-            }
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 

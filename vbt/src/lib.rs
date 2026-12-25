@@ -2,10 +2,12 @@
 
 pub mod cancel;
 pub mod context;
+pub mod hls;
 pub mod ledger;
 pub mod push;
 pub mod riot;
 pub mod stream;
+mod thin;
 pub mod tracker;
 
 #[cfg(feature = "scoreboard")]

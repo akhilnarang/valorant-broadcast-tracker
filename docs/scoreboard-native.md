@@ -29,8 +29,9 @@ There is no detector and no free-text OCR.
   (`vision::plates`, weights `assets/recognizer/digits_lr.bin`). It is already trusted at
   97.5% coverage and about 0.1% error.
 
-**Measured effect of the pruned head.** Medians over alternated `--bench 80` runs pinned to
-P-cores on a 12th-gen i5 (relative numbers only; the machine drifts):
+**Measured effect of the pruned head.** Medians over alternated `--bench 80` runs with ONNX
+Runtime, its memory pattern off and on, pinned to P-cores on a 12th-gen i5 (relative numbers
+only; the machine drifts):
 
 | Input | threads | full head | pruned, pattern off | pruned, pattern on |
 |---|---|---|---|---|
@@ -53,13 +54,16 @@ crosses no acceptance threshold on the fixtures.
 - K/D/A digits: one frame holds only digits 0–6, so a template set has to be harvested
   across many frames. The model already reads all 30 cells correctly on both test frames
   at 720p and 1080p, with large margins (table below).
-- The cost is one onnxruntime dependency. It is contained in its own crate
-  (`scoreboard/`), so a build that disables the scoreboard feature never links ONNX.
+- The cost is one inference dependency, `rten`. It is contained in its own crate
+  (`scoreboard/`), so a build that disables the scoreboard feature never links it.
 
 ### Measured evidence
 
-Measurements used ONNX Runtime CPU, PP-OCRv6 tiny, crops at the boxes in §2, and BGR
-input. Margins are in nats (log-likelihood of best minus runner-up).
+The scores in this document were measured with ONNX Runtime CPU, PP-OCRv6 tiny, crops at the
+boxes in §2, and BGR input. Margins are in nats (log-likelihood of best minus runner-up). The
+reader runs the same model on `rten`. On 2733 real 720p frames (strip, tags and 142 tables)
+its scores differ from ONNX Runtime's by at most 0.0004 nats, with AVX-512 and with AVX2 (on
+frames of a 360p source by at most 0.0005), and no winner, free decode or verdict changes.
 
 | Field | TL–G2 R6, 1080p PNG | same frame downscaled to 720p | XLG–KC R19, 720p JPEG |
 |---|---|---|---|
@@ -76,11 +80,9 @@ Other measurements:
 - For comparison, free greedy decoding of whole K/D/A strings confuses `/` with `1` or
   `3`, and the round at 720p reads as `ROUNDB`. That is why we use per-cell crops and
   lexicons.
-- Inference cost for the whole frame (1 names batch of 10 plus 1 cells batch of 30): about
-  66 ms at 1 intra-op thread and about 45 ms at 2 threads. A native binary adds roughly 1–2 ms
-  of preprocessing.
-- Memory: an ORT tiny session is about 17–20 MB. A batch of 10 at 48×240 adds about 20 MB
-  of activations.
+- A whole table read (header, 10 names and 30 cells) takes about 105 ms of CPU on one core of
+  a 2.1 GHz Xeon.
+- Memory: the loaded model and its activations add 8 to 10 MB to the tracker's RSS.
 
 ## 2. Geometry (1080p pixel boxes, scaled by frame width like `Frame::crop`)
 
@@ -147,13 +149,12 @@ R19 (`13/14/2`, `24/7/5`, `6/8/10`).
   wider, so the 720p right-name crops keep their full width instead of being truncated.
   The tests rerun every field per crop (`BatchMode::PerCrop`) to check that padding does
   not change any field's winning candidate on the fixtures.
-- Session options:
-  - intra-op threads 2 (configurable) and inter-op threads 1;
-  - `session.intra_op.allow_spinning = "0"`;
-  - memory pattern on (ORT's default): buffers are reused across runs of the same shape.
-    Left off, the pruned model's activations are churned through mmap/munmap (about 11k
-    minor page faults per read, measured), and that overhead cancels the head's saving;
-  - CPU memory arena off.
+- Model options:
+  - one model, shared by all three readers;
+  - its own thread pool, 1 thread in the tracker and 2 in the CLI (both configurable).
+    `rten` also starts a global pool with a thread per physical core, which stays idle; it
+    has no option to leave it out, so the launch scripts set `RTEN_NUM_THREADS=1`;
+  - only the operators the model uses are registered, so the others are not linked.
 
 ### 3.2 CTC candidate score (log domain)
 
@@ -243,20 +244,18 @@ The reader is the `vbt-scoreboard` crate, wired into the tracker in-process behi
 ```toml
 [dependencies]
 vbt-vision = { path = "../vision" }
-ort = "=2.0.0-rc.13"   # pin: the API changes between RCs. Default features statically link ORT via download-binaries.
+rten = { version = "0.24", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.24"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
 
-The first build needs network access to fetch ORT (cached in `~/.cache/ort.pyke.io`).
-After that ORT comes from the cache, and the binary has no `.so` dependency.
-
 ```
 scoreboard/src/
   lib.rs        model constant, error type, re-exports
   main.rs       the CLI + --serve loop
-  model.rs      the ORT session options and the pruned model's class list
+  model.rs      the shared model, its options and the pruned model's class list
   geometry.rs   §2 boxes, presence gate
   tensor.rs     crop -> CHW f32 (image::imageops::resize, FilterType::CatmullRom), BGR, padding
   ctc.rs        classes, log probs, score, best
@@ -272,13 +271,8 @@ tools/
     (or copies from `VBT_SCOREBOARD_MODEL`) into `OUT_DIR` after checking its sha256;
   - the plate classifier `assets/recognizer/digits_lr.bin` (i32 classes, i32 features, i32 ids, f32 intercepts, f32 coefficients row-major, all
     little-endian), embedded once by `vbt-vision` and shared with the main tracker.
-- ort usage (rc.13):
-  - Build the session with
-    `Session::builder()?.with_intra_threads(n)?.with_inter_threads(1)?.with_intra_op_spinning(false)?.with_memory_pattern(true)?.with_execution_providers([CPU::default().with_arena_allocator(false).build()])?.commit_from_memory(MODEL_BYTES)?`.
-  - Read classes from `session.metadata()?.custom("character")`.
-  - Create inputs with `TensorRef::from_array_view(([n, 3, 48, w], data))`.
-  - Call `session.run(ort::inputs!["x" => t])`, then
-    `outputs["fetch_name_0"].try_extract_tensor::<f32>()`.
+- `rten` reads the classes from the model's `character` metadata field. 0.24 is the newest
+  version that builds with the workspace's `rust-version`.
 - Team scores come from the shared `vbt-vision` plate reader, not the model, so the
   scoreboard cannot drift from the tracker's own score reads.
 
@@ -305,15 +299,13 @@ target/release/vbt --file clip.mp4 --scoreboard-context ctx.json [--scoreboard-t
 
 With a context configured, the tracker runs the table reader at its scoreboard cadence
 (every 5 s) and records a `scoreboard_observation` ledger event per read. The model is
-also loaded without that flag: the map-strip reader owns a second ORT session from
-startup, because it answers the strip read on every map start and join. Measured at the
-init boundary (median of 15 release runs on the 12th-gen i5 used for §6.2), the template
-recognizer alone costs 0.9 ms and 9.2 MiB peak RSS, and the strip session adds 23 ms and
-26 MiB. A strip session or model that fails to load is not fatal: the tracker logs a
-warning and falls back to the template strip reader alone - the reader a build without
-the `scoreboard` feature uses, with its 0.75 anchor floor - so a library or model problem
-degrades the strip read instead of taking the process down. The `--scoreboard-context`
-table reader still exits on failure, because that flag is explicit.
+also loaded without that flag, because the map-strip and team tag readers use it. All
+three readers share one model (`model::Model::shared`), which takes about 5 ms of CPU to
+load. A model that fails to load is not fatal: the tracker logs a warning and falls back to
+the template strip reader alone - the reader a build without the `scoreboard` feature uses,
+with its 0.75 anchor floor - so a model problem degrades the strip read instead of taking
+the process down. The `--scoreboard-context` table reader still exits on failure, because
+that flag is explicit.
 
 ## 5. Verification
 
@@ -324,7 +316,7 @@ table reader still exits on failure, because that flag is explicit.
   to 720p and XLG–KC 720p equals the `.expected.json` files, that
   `scoreboard/testdata/abyss-start.png` reads `null`, and that reading every field per crop
   (`BatchMode::PerCrop`) picks the same winning candidate as the batched read.
-- `vbt-scoreboard --bench N` prints session init and image decode times and the read's p50,
+- `vbt-scoreboard --bench N` prints model load and image decode times and the read's p50,
   p95 and max over N runs.
 - The reader covers the buy-phase table only, not the in-game Tab table.
 
@@ -406,12 +398,9 @@ by a probe over the same code as the tests.
   frame it refuses is `split2/f_049.png` (Abyss at a 42.3-nat margin) whose free decode is
   `ABYS5` 6.12 nats better than Abyss - the conservative side of the unknown-text rule,
   which refuses rather than guesses.
-- Cost: 5.7 ms p50 / 6.8 ms p95 per read at 2 intra-op threads, 6.7/7.3 at 1
-  (release build, 12th-gen i5, including the anchor and the fallback; the free decode adds
-  one more short CTC recursion). The tracker calls it at most twice per 5 s, so the 1 fps
-  budget is unaffected. Peak RSS on the same replay: 186.7 MB against 186.8 for the
-  template-only build, and 194.4 against 191.7 with the scoreboard table reader also
-  loaded; the second session shares the ORT runtime and the model mapping.
+- Cost: about 6 ms of CPU per read (release build, one core of a 2.1 GHz Xeon, including the
+  anchor and the fallback; the free decode adds one more short CTC recursion). The tracker
+  calls it at most twice per 5 s, so the 1 fps budget is unaffected.
 
 ### 6.3 Failure modes
 

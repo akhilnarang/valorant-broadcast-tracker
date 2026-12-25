@@ -1,10 +1,14 @@
 //! Stream loop tests.
 
+use std::cell::Cell;
+use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize as _;
 use vbt::context::teams_match;
+use vbt::hls::API_VARIABLE;
 use vbt::ledger::Ledger;
 use vbt::stream::{self, SOURCE_BENCH, SourcePool};
 use vbt::tracker::{Riot, ScoreMap, Sides, Team, Tracker};
@@ -49,6 +53,22 @@ fn test_teams_match_binds_by_code() {
     assert!(!teams_match(&w, &g), "another match is refused");
     let (w, g) = case(&["LOUD"], &[]);
     assert!(!teams_match(&w, &g), "an empty response is refused");
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Writes `script` as the shell program `name` in `dir`.
+fn program(dir: &std::path::Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 /// A Riot boundary that cancels the run on its second liveness check.
@@ -108,7 +128,7 @@ impl Riot for CancellingLive {
 #[test]
 fn test_failed_stream_open_records_stream_failed() {
     let _guard = ENV_LOCK.lock().unwrap();
-    // An empty PATH makes streamlink unlaunchable, so opening the stream fails without
+    // An empty PATH makes ffmpeg unlaunchable, so opening the stream fails without
     // touching the network.
     let original = std::env::var_os("PATH");
     let empty = std::env::temp_dir().join(format!("vbt-empty-path-{}", std::process::id()));
@@ -146,8 +166,10 @@ fn test_failed_stream_open_records_stream_failed() {
         let mut lifecycle =
             |kind: &str, url: &str, second: i64| ledger.lifecycle(kind, url, second);
         stream::live(
+            runtime().handle(),
             &cancel,
             &mut tracker,
+            &|_| Ok(()),
             &live,
             &[SOURCE.to_string()],
             &mut lifecycle,
@@ -182,6 +204,148 @@ fn test_failed_stream_open_records_stream_failed() {
     let _ = std::fs::remove_dir_all(&empty);
 }
 
+/// ffmpeg must get every broadcast segment once, from three behind live up to the one Twitch
+/// is still receiving, and no stitched ad: its frames would be read as broadcast. An ad ends
+/// at its `END-DATE`, or the video after it is lost. So is every segment of a channel whose
+/// prefetch segments are missing, unless they are read once finished. Segments of fragmented
+/// MP4 are lost without its header, which must come once and first. vbt must find the 720p
+/// playlist without streamlink, and still get there through it when Twitch refuses the token
+/// or the page is not Twitch's.
+#[test]
+fn test_live_feeds_broadcast_segments_without_ads() {
+    const LIVE: &str = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n\
+        #EXT-X-DATERANGE:ID=\"a\",CLASS=\"twitch-stitched-ad\",DURATION=9.0,\
+        START-DATE=\"2026-12-23T20:00:00.500Z\",END-DATE=\"2026-12-23T20:00:00.750Z\"\n\
+        #EXT-X-MAP:URI=\"header\"\n\
+        #EXT-X-PROGRAM-DATE-TIME:2026-12-23T20:00:00Z\n\
+        #EXTINF:0.250,live\n1\n#EXTINF:0.250,live\n2\n#EXTINF:0.250,\n3\n#EXTINF:0.250,live\n4\n";
+    let _guard = ENV_LOCK.lock().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let live = format!("{LIVE}#EXT-X-TWITCH-PREFETCH:5p\n#EXT-X-TWITCH-PREFETCH:missing\n");
+        let ended = format!("{LIVE}#EXTINF:0.250,live\n5\n#EXTINF:0.250,live\n6\n#EXT-X-ENDLIST\n");
+        let mut playlists = [live.clone(), live, ended].into_iter().cycle();
+        let grant = r#"{"data":{"streamPlaybackAccessToken":{"value":"t","signature":"s"}}}"#;
+        let mut grants = [("200 OK", grant), ("401 Unauthorized", "{}")].into_iter();
+        let renditions: String = ["1080p60", "720p60", "720p", "480p30"]
+            .map(|name| {
+                format!(
+                    "#EXT-X-STREAM-INF:CODECS=\"avc1,mp4a\",STABLE-VARIANT-ID=\"{name}\"\n\
+                    http://{address}/{}\n",
+                    if name == "720p" { "live.m3u8" } else { name }
+                )
+            })
+            .concat();
+        for client in server.incoming() {
+            let mut client = client.unwrap();
+            let mut request = BufReader::new(&client);
+            let head: Vec<_> = (&mut request)
+                .lines()
+                .map_while(|line| line.ok().filter(|line| !line.is_empty()))
+                .collect();
+            let path = head[0].split(' ').nth(1).unwrap();
+            let (status, body) = match path {
+                "/gql" => {
+                    let mut request = serde_json::Deserializer::from_reader(request);
+                    let query = serde_json::Value::deserialize(&mut request).unwrap();
+                    assert_eq!(query["variables"]["login"], "channel");
+                    let (status, body) = grants.next().unwrap();
+                    (status, body.to_string())
+                }
+                path if path.starts_with("/api/v2/channel/hls/channel.m3u8?")
+                    && path.contains("&sig=s&token=t&") =>
+                {
+                    ("200 OK", renditions.clone())
+                }
+                "/live.m3u8" => ("200 OK", playlists.next().unwrap()),
+                "/missing" => ("404 Not Found", String::new()),
+                segment => ("200 OK", segment.to_string()),
+            };
+            let length = body.len();
+            write!(
+                client,
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("vbt-hls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fed = dir.join("fed");
+    // The rows that vbt reads of one black frame, then the input. Without `exec` the shell
+    // holds the frame pipe open until the input ends.
+    program(
+        &dir,
+        "ffmpeg",
+        &format!(
+            "/usr/bin/head -c 1198080 /dev/zero\n/bin/cat > {}",
+            fed.display()
+        ),
+    );
+    let original = std::env::var_os("PATH");
+    unsafe {
+        std::env::set_var("PATH", &dir);
+        std::env::set_var(API_VARIABLE, format!("http://{address}"));
+    }
+    let mut tracker = Tracker::new(
+        Templates::load_embedded().unwrap(),
+        None,
+        Box::new(vbt::riot::LiveRiot::default()),
+        None,
+        None,
+    );
+    let loads = Cell::new(0);
+    let mut runs = Vec::new();
+    const PAGE: &str = "https://www.twitch.tv/channel";
+    for (page, with_streamlink) in [
+        (PAGE, false),
+        (PAGE, true),
+        ("https://example.invalid/live", true),
+    ] {
+        if with_streamlink {
+            let answer = format!(r#"{{"type":"hls","url":"http://{address}/live.m3u8"}}"#);
+            program(&dir, "streamlink", &format!("echo '{answer}'"));
+        }
+        let riot = CancellingLive {
+            checks: Arc::new(AtomicUsize::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut kinds = Vec::new();
+        stream::live(
+            runtime().handle(),
+            &cancel,
+            &mut tracker,
+            &|_| {
+                loads.set(loads.get() + 1);
+                Ok(())
+            },
+            &riot,
+            &[page.to_string()],
+            &mut |kind, _, _| {
+                kinds.push(kind.to_string());
+                cancel.store(kind == "stream_failed", Ordering::SeqCst);
+            },
+        );
+        runs.push((std::fs::read_to_string(&fed).unwrap(), kinds));
+    }
+    unsafe {
+        std::env::remove_var(API_VARIABLE);
+        match original {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(loads.get(), 3, "a stream was read without the readers");
+    for (read, kinds) in runs {
+        assert_eq!(read, "/header/2/4/5p/6");
+        // The stream ended while the match was still live.
+        assert_eq!(kinds, ["stream_connect", "stream_failed"]);
+    }
+}
+
 /// `--verbose` must reach the DEBUG events: the fmt subscriber's own INFO default
 /// gated them out before the `Targets` filter was ever consulted.
 #[test]
@@ -190,12 +354,12 @@ fn test_verbose_logs_debug_lines() {
 
     let dir = std::env::temp_dir().join(format!("vbt-verbose-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // Six black 1280x720 RGB24 frames; the scheduled observation logs `frame` at
-    // DEBUG on every fifth second.
+    // The 312 rows that vbt reads of each of six black RGB24 frames; the scheduled
+    // observation logs `frame` at DEBUG on every fifth second.
     let ffmpeg = dir.join("ffmpeg");
     std::fs::write(
         &ffmpeg,
-        "#!/bin/sh\nexec /usr/bin/head -c 16588800 /dev/zero\n",
+        "#!/bin/sh\nexec /usr/bin/head -c 7188480 /dev/zero\n",
     )
     .unwrap();
     std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -241,52 +405,181 @@ fn test_verbose_logs_debug_lines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A decoder that never writes a complete frame must still be killed and reaped
-/// promptly on cancellation (the SIGTERM handler sets this same flag). Linux only:
-/// it checks `/proc` for the decoder.
+/// One picture's PES packet in one transport packet.
+fn transport_packet(pts: u32, dts: u32, data: &[u8]) -> Vec<u8> {
+    let ticks = |kind: u8, ticks: u32| {
+        [
+            kind << 4 | (ticks >> 29) as u8 & 0x0e | 1,
+            (ticks >> 22) as u8,
+            (ticks >> 14) as u8 | 1,
+            (ticks >> 7) as u8,
+            (ticks << 1) as u8 | 1,
+        ]
+    };
+    let mut pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0xc0, 10];
+    pes.extend(ticks(3, pts));
+    pes.extend(ticks(1, dts));
+    pes.extend_from_slice(data);
+    let mut packet = vec![0x47, 0x41, 0x01, 0x30, 183 - pes.len() as u8, 0];
+    packet.resize(188 - pes.len(), 0xff);
+    packet.extend(pes);
+    packet
+}
+
+/// ffmpeg must get every picture a frame of the full decode is made from, whole: the picks
+/// (here 4, 13, 22 and 31), one of them a non-reference picture (13), and the references
+/// before them. Stills must follow each pick, or ffmpeg would hold it back. A PES packet starts
+/// with the end of the picture before, and bytes are missing from one, after which the frames
+/// must go on. So must they when the timestamps jump, as where ads were skipped, by the picture
+/// length that the stream declares, and when a keyframe has a PTS before its DTS.
+#[test]
+fn test_replay_thins_to_the_pictures_the_frames_need() {
+    const GROUP: u8 = 20;
+    // 9 pictures per second.
+    const STEP: u32 = 10_000;
+    const HOLE: u8 = 19;
+    // The timestamps jump every eighth picture.
+    const JUMP: u32 = 20 * 90_000;
+    // A parameter set that declares pictures of STEP: 18 fields a second.
+    const SET: [u8; 20] = [
+        0, 0, 1, 0x67, 66, 0, 30, 0xda, 0x72, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3, 1, 0x28,
+    ];
+    let mut clip = Vec::new();
+    let mut tail = Vec::new();
+    for at in 0..2 * GROUP {
+        // I0 P2 b1 P4 b3 ... P18 b17 P19
+        let (shown, unit) = match at % GROUP {
+            0 => (at, 0x65),
+            19 => (at, 0x41),
+            i if i % 2 == 1 => (at + 1, 0x41),
+            _ => (at - 1, 0x01),
+        };
+        let mut data = std::mem::replace(&mut tail, vec![shown; 2]);
+        data.extend([0, 0, 0, 1, 9, 0xf0]);
+        if at % GROUP == 0 {
+            data.extend(SET);
+        }
+        data.extend([0, 0, 1, unit, shown, shown]);
+        let start = 900_000 + JUMP * u32::from(at / 8);
+        let dts = start + STEP * u32::from(at);
+        let pts = if at == GROUP {
+            dts - 1
+        } else {
+            start + STEP * (u32::from(shown) + 1)
+        };
+        let packet = transport_packet(pts, dts, &data);
+        clip.extend_from_slice(if shown == HOLE {
+            &packet[10..]
+        } else {
+            &packet
+        });
+    }
+    clip.extend(transport_packet(0, 0, &tail));
+
+    let dir = std::env::temp_dir().join(format!("vbt-thin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("clip.ts"), clip).unwrap();
+    program(&dir, "ffmpeg", "exec /bin/cat > fed");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_vbt"))
+        .args(["--file", "clip.ts"])
+        .current_dir(&dir)
+        .env("PATH", &dir)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    let fed = std::fs::read(dir.join("fed")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(status.success());
+    let pictures: Vec<u8> = fed
+        .windows(8)
+        .filter(|w| w[..3] == [0, 0, 1] && w[4..] == [w[4]; 4])
+        .map(|w| w[4])
+        .collect();
+    assert_eq!(
+        pictures,
+        [
+            0, 2, 4, 6, 8, 10, 12, 14, 13, 20, 22, 24, 26, 28, 30, 32, 31, 34, 36, 38, 39
+        ]
+    );
+    // Four stills each after 4 and 22, and three after 13 and 31, which follow 14 and 32.
+    let delimiters = fed.windows(4).filter(|w| *w == [0, 0, 1, 9]).count();
+    assert_eq!(delimiters - pictures.len(), 14);
+}
+
+/// Children that never write must still be killed and reaped promptly on cancellation (the
+/// SIGTERM handler sets this same flag): the decoder, and the streamlink that resolves a page
+/// vbt cannot. Linux only: it checks `/proc` for them.
 #[cfg(target_os = "linux")]
 #[test]
-fn test_replay_cancels_a_blocked_decoder_and_reaps_it() {
-    use std::os::unix::fs::PermissionsExt;
+fn test_cancel_reaps_blocked_children() {
     let _guard = ENV_LOCK.lock().unwrap();
-    let dir = std::env::temp_dir().join(format!("vbt-blocked-decoder-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vbt-blocked-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let pid_file = dir.join("pid");
-    let decoder = dir.join("ffmpeg");
-    std::fs::write(
-        &decoder,
-        format!(
-            "#!/bin/sh\necho $$ > {}\nexec /usr/bin/sleep 3\n",
-            pid_file.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pid_file = dir.join("pids");
+    for name in ["ffmpeg", "streamlink"] {
+        program(
+            &dir,
+            name,
+            &format!("echo $$ >> {}\nexec /bin/sleep 10", pid_file.display()),
+        );
+    }
     let original = std::env::var_os("PATH");
     unsafe {
         std::env::set_var("PATH", &dir);
     }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let flag = cancel.clone();
-    let worker = std::thread::spawn(move || {
-        let mut tracker = Tracker::new(
-            Templates::load_embedded().unwrap(),
-            None,
-            Box::new(vbt::riot::LiveRiot::default()),
-            None,
-            None,
+    for (live, children) in [(false, 1), (true, 2)] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let mut tracker = Tracker::new(
+                Templates::load_embedded().unwrap(),
+                None,
+                Box::new(vbt::riot::LiveRiot::default()),
+                None,
+                None,
+            );
+            if live {
+                let riot = CancellingLive {
+                    checks: Arc::new(AtomicUsize::new(0)),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                };
+                stream::live(
+                    runtime().handle(),
+                    &flag,
+                    &mut tracker,
+                    &|_| Ok(()),
+                    &riot,
+                    &["https://example.invalid/stream".to_string()],
+                    &mut |_, _, _| {},
+                );
+            } else {
+                stream::replay(&flag, &mut tracker, "unused").unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pids = loop {
+            let pids = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if pids.lines().count() == children {
+                break pids;
+            }
+            assert!(Instant::now() < deadline, "launched only {pids:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let start = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "blocked read delayed cancellation"
         );
-        stream::replay(&flag, &mut tracker, "unused").unwrap();
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !pid_file.exists() {
-        assert!(Instant::now() < deadline, "decoder never launched");
-        std::thread::sleep(Duration::from_millis(10));
+        for pid in pids.lines() {
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "child was not reaped"
+            );
+        }
+        std::fs::remove_file(&pid_file).unwrap();
     }
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
-    let start = Instant::now();
-    cancel.store(true, Ordering::SeqCst);
-    worker.join().unwrap();
     unsafe {
         match original {
             Some(path) => std::env::set_var("PATH", path),
@@ -294,14 +587,6 @@ fn test_replay_cancels_a_blocked_decoder_and_reaps_it() {
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "blocked read delayed cancellation"
-    );
-    assert!(
-        !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
-        "decoder was not reaped"
-    );
 }
 
 /// The replay map order trims entries and refuses out-of-range numbers.

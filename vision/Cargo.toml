@@ -12,4 +12,4 @@ publish.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
