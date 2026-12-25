@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HOSTS = {
     "esports-api.service.valorantesports.com",
     "example.invalid",
+    "ffmpeg.org",
     "files.akhilnarang.dev",
     "github.com",
     "gql.twitch.tv",
@@ -93,7 +94,7 @@ STRIPS = "assets/recognizer/strip_templates.json"
 PAUSES = "assets/recognizer/pause_templates.json"
 STREAM = "vbt/src/stream.rs"
 LEXICON = "scoreboard/src/strip.rs"
-DEPLOY = "deploy/README.md"
+FFMPEG = "deploy/build-ffmpeg.sh"
 VISION = "vision/Cargo.toml"
 TOOLCHAIN = "rust-toolchain.toml"
 # Asset rows from before this table, whose broadcast or source nobody wrote down.
@@ -106,12 +107,13 @@ UNRECORDED = {
 }
 # The files that pin a download by URL and sha256.
 PINS = [
+    FFMPEG,
     "scoreboard/build.rs",
     "scoreboard/tools/prune_head.py",
     "scripts/fetch-testdata.sh",
     "vision/tools/train_digits.py",
 ]
-READS = [*PINS, ASSETS, STRIPS, PAUSES, STREAM, LEXICON, DEPLOY, VISION, TOOLCHAIN]
+READS = [*PINS, ASSETS, STRIPS, PAUSES, STREAM, LEXICON, VISION, TOOLCHAIN]
 
 SUBJECT = re.compile(
     r"(?:Revert \")?"
@@ -258,13 +260,13 @@ def crate_rules(texts: dict[str, str]):
         yield f"{TOOLCHAIN}:1: pin the channel to a full version, because lints change between releases"
 
     decode = re.search(r"\bDECODE_VF: &str =[^;]*;", texts[STREAM])
-    built = re.search(r"--enable-filter=([\w,]+)", texts[DEPLOY])
+    built = re.search(r"--enable-filter=([\w,]+)", texts[FFMPEG])
     if not decode or not built:
-        yield f"{STREAM}:1: no DECODE_VF here, or no --enable-filter in {DEPLOY}, to compare"
+        yield f"{STREAM}:1: no DECODE_VF here, or no --enable-filter in {FFMPEG}, to compare"
         return
     used = set(re.findall(r'[",](?:\\\s+)?([a-z]\w*)(?=[=,"])', decode[0]))
     if missing := used - set(built[1].split(",")):
-        where = at(DEPLOY, texts[DEPLOY], built.start())
+        where = at(FFMPEG, texts[FFMPEG], built.start())
         yield f"{where}: the ffmpeg build lacks the filters {sorted(missing)} of DECODE_VF"
 
 
