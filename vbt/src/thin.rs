@@ -6,8 +6,8 @@
 //! between the last pick before a keyframe and that keyframe, and every other stream. ffmpeg
 //! then decodes 12 of 30 pictures a second on the VCT channel, and at least three quarters of
 //! them on channels without non-reference pictures. With low latency these are 9 of 30 and
-//! about half ([`Thinner::anchor`]), and also about half above 720p when the stream is read from
-//! a playlist ([`Thinner::hls`]).
+//! about half ([`Thinner::anchor`]), and a stream that no stills are made for, mostly one above
+//! 720p, is always anchored like that.
 //!
 //! ffmpeg lets go of a pick only when it has later pictures. It gets small ones made here, so
 //! that it need not decode real ones for that or wait for them.
@@ -109,15 +109,11 @@ pub struct Thinner {
     /// otherwise move away from the picks. A keyframe further off changes nothing.
     ///
     /// This is for low-latency streams. In others a segment comes as a whole, and a score that
-    /// changes in its last second would wait for the next one. A replay keeps its frames.
+    /// changes in its last second would wait for the next one. A stream that no stills are made
+    /// for is anchored whatever this says, in a replay too. That is mostly one above 720p, which
+    /// takes the most decoding. Live without low latency, a change is then seen 0.5 s later on
+    /// average.
     pub anchor: bool,
-    /// Whether the stream is read from an HLS playlist. One that no stills are made for is then
-    /// anchored without low latency too.
-    ///
-    /// That is mostly a stream above 720p, which takes the most decoding. The cost is the wait
-    /// above: a score that changes in the second half of a segment is seen with the next one, so
-    /// a change is seen 0.5 s later on average.
-    pub hls: bool,
     /// Bytes not read yet: the start of a packet, or all of them while the kind is unknown.
     input: Vec<u8>,
     /// The times in the last PES packet that has any.
@@ -211,6 +207,15 @@ impl Thinner {
         mem::take(&mut self.output)
     }
 
+    /// How many frames ffmpeg can make of what was returned so far, or 0 once a parameter set
+    /// says that stills are made.
+    pub fn frames(&self) -> i64 {
+        if self.sequence.blocks > 0 {
+            return 0;
+        }
+        self.end / CLOCK - 1 - i64::from(self.after > 0)
+    }
+
     /// Returns what is left to decode at the end of the stream.
     pub fn finish(mut self) -> Vec<u8> {
         if matches!(self.kind, Kind::Unknown) {
@@ -283,9 +288,7 @@ impl Thinner {
             // This one stays, since ffmpeg counts from it when it is the first picture.
             let shift = self.end - BEFORE_END - shown;
             // The first keyframe brings the parameter set, which tells whether there are stills.
-            if (self.anchor || self.hls && self.sequence.blocks == 0)
-                && (first || shift.abs() < BEFORE_END)
-            {
+            if (self.anchor || self.sequence.blocks == 0) && (first || shift.abs() < BEFORE_END) {
                 self.keyframe += shift;
                 self.decoded = self.decoded.map(|(last, clock)| (last, clock + shift));
             }
