@@ -176,7 +176,7 @@ fn test_second_live_writer_fails_on_lock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// The score request's method, path, headers and body.
+// The score request's method, path, headers and body, which the README's push contract shows.
 #[tokio::test]
 async fn test_publish_writes_score_over_unix_socket() {
     let dir = temp_dir("publish");
@@ -238,7 +238,7 @@ async fn test_publish_writes_score_over_unix_socket() {
         .recv_timeout(Duration::from_secs(5))
         .expect("backend got no request");
     assert_eq!(got.method, "PUT");
-    assert_eq!(got.path, vbt::push::SCORE_PATH);
+    assert_eq!(got.path, "/api/v1/video/score");
     assert_eq!(
         got.headers.get("content-type").map(String::as_str),
         Some("application/json")
@@ -273,29 +273,40 @@ async fn test_publish_writes_score_over_unix_socket() {
     );
 
     // A pause in progress rides the same body as a fifth, optional field.
-    pusher
-        .publish(
-            2,
-            &score(&[("LOUD", 8), ("EDG", 5)]),
-            &teams,
-            "LOUD",
-            Status::Ok,
-            Some(&Pause {
-                kind: "tech_pause".into(),
-                reason: "GEAR".into(),
-                since: 120,
-            }),
-        )
-        .await
-        .expect("publish with pause");
-    let got = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("paused request");
-    let body: serde_json::Value = serde_json::from_slice(&got.body).unwrap();
+    let mut paused = Vec::new();
+    for reason in ["GEAR", ""] {
+        pusher
+            .publish(
+                2,
+                &score(&[("LOUD", 8), ("EDG", 5)]),
+                &teams,
+                "LOUD",
+                Status::Ok,
+                Some(&Pause {
+                    kind: "tech_pause".into(),
+                    reason: reason.into(),
+                    since: 120,
+                }),
+            )
+            .await
+            .expect("publish with pause");
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused request");
+        paused.push(serde_json::from_slice::<serde_json::Value>(&got.body).unwrap());
+    }
     assert_eq!(
-        body["pause"],
+        paused[0]["pause"],
         serde_json::json!({"kind": "tech_pause", "reason": "GEAR", "since": 120})
     );
+    let example = include_str!("../../README.md")
+        .split_once("## Push contract")
+        .and_then(|(_, contract)| contract.split("```").nth(1)?.strip_prefix("json"))
+        .expect("the README's push contract has an example");
+    let mut example: serde_json::Value = serde_json::from_str(example).unwrap();
+    assert!(example["observed_at"].is_i64(), "observed_at is a number");
+    example["observed_at"] = paused[1]["observed_at"].clone();
+    assert_eq!(paused[1], example, "the README's example is not a body");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -397,7 +408,7 @@ async fn test_fetch_context_over_unix_socket() {
     );
     let request = rx.recv_timeout(Duration::from_secs(5)).expect("no request");
     assert_eq!(request.method, "GET");
-    assert_eq!(request.path, vbt::push::CONTEXT_PATH);
+    assert_eq!(request.path, "/api/v1/video/context");
     assert_eq!(request.raw_query, "codes=LOUD%2CEDG");
     assert_eq!(
         request.headers.get("x-video-token").map(String::as_str),

@@ -13,9 +13,9 @@ tag crops the tracker learns while it runs.
 ## How it works
 
 ```text
-Twitch HLS ─► ffmpeg 1 fps 1280x720 RGB ─► vbt ─► val-esports-backend (Unix socket)
-                                            ▲
-                                    Riot esports API (teams, sides, map results)
+Twitch HLS ─► vbt: read, thin ─► ffmpeg: 1 fps 1280x720 RGB ─► vbt: track ─► val-esports-backend
+                                                                    ▲        (Unix socket)
+                                              Riot esports API (teams, sides, map results)
 ```
 
 Every frame, vbt reads both score plates by template matching, with a small digit
@@ -28,7 +28,10 @@ trust what it sees it publishes `status: error`.
 vbt finds and reads the Twitch stream itself and hands ffmpeg only the pictures a 1 fps decode
 needs. streamlink steps in where that fails, and it finds the streams of other sites. The stream
 is only opened while Riot lists a live match. `--events-file <path>` appends every tracked change as
-one JSON line, so a replay and a live run can be diffed.
+one JSON line. To compare two runs, diff their `--canonical` output instead: every line of the events
+file carries the wall clock.
+
+[docs/ledger.md](docs/ledger.md) lists the keys, kinds and sources of the events file.
 
 [docs/architecture.md](docs/architecture.md) has every rule, threshold and interface.
 [docs/shadow-audit.md](docs/shadow-audit.md) covers the read-only visual audit, and
@@ -44,15 +47,15 @@ scoreboard/  vbt-scoreboard: readers over the PP-OCRv6 recognition model for the
 vbt/         the tracker library, the `vbt` binary and `vbt-probe`
 assets/      embedded image assets: glyphs, recognizer weights and templates
 testdata/    test fixtures; the images are fetched by scripts/fetch-testdata.sh
-scripts/     fetch-testdata.sh
+scripts/     check.sh with the checks that CI runs, and fetch-testdata.sh
 deploy/      example systemd unit and launch scripts
-docs/        architecture, shadow audit and scoreboard documentation
+docs/        documentation
 ```
 
 ## Build and test
 
-Runs on Linux only. Needs Rust 1.89 or newer (edition 2024), and `streamlink` plus `ffmpeg` 5.1
-or newer at runtime.
+Runs on Linux only. rustup installs the toolchain that `rust-toolchain.toml` pins; the code itself
+needs Rust 1.89 or newer (edition 2024). At runtime vbt needs `streamlink`, and `ffmpeg` 5.1 or newer.
 
 The test images and the scoreboard model are not in git. Both are downloaded from
 `files.akhilnarang.dev/cdn/valorant/ocr/v1/`. Fetch the images once before running the tests;
@@ -64,13 +67,10 @@ scripts/fetch-testdata.sh                  # or: scripts/fetch-testdata.sh vbt-t
 
 `scoreboard/build.rs` downloads `PP-OCRv6_rec_pruned.onnx` with `curl` on the first build and checks
 its sha256. To skip the download, set `VBT_SCOREBOARD_MODEL` to the absolute path of a
-local copy.
+local copy, or build vbt with `--no-default-features`, which leaves the model's readers out.
 
 ```sh
-cargo test --workspace
-cargo test -p vbt --no-default-features    # tracker only, no ONNX, no model download
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+scripts/check.sh                           # every check that CI runs, or: scripts/check.sh tests
 cargo build --release -p vbt --bin vbt     # target/release/vbt
 ```
 
@@ -87,16 +87,21 @@ target/release/vbt --file clip.mp4 --canonical --events-file events.jsonl
 target/release/vbt --file clip.mp4 --map-order Sunset,Split,Ascent
 
 # Live, publishing over BACKEND_SOCKET with the token in VIDEO_TOKEN_FILE
-# (both from the environment or a .env in the working directory):
+# (both from the environment or a .env in the working directory). Unless both are set, vbt
+# runs, publishes nothing and says nothing about it:
 target/release/vbt
 
 # Shadow: read everything, never write the token or PUT scores; the ledger goes to
 # shadow.jsonl (to stdout without --events-file).
 target/release/vbt --shadow --events-file shadow.jsonl
 
-# In-process buy-phase scoreboard (needs a context file with two teams and rosters).
+# In-process buy-phase scoreboard. ctx.json has the two teams and their rosters:
+# {"teams": [{"tag": "TL", "players": ["nAts", ...]}, {"tag": "G2", "players": ["leaf", ...]}]}
 target/release/vbt --file clip.mp4 --scoreboard-context ctx.json
 ```
+
+`vbt-scoreboard` runs the scoreboard reader on its own. Its flags and the framing of `--serve` are in
+the module doc of [scoreboard/src/main.rs](scoreboard/src/main.rs).
 
 A `--canonical` line looks like this:
 
@@ -129,18 +134,51 @@ ffmpeg. See [deploy/README.md](deploy/README.md) for the layout and the
 
 ## Push contract
 
-The tracker writes to val-esports-backend over its Unix socket; the backend's `VideoScore`
-schema defines the body.
+The tracker writes to val-esports-backend over its Unix socket; the backend's `VideoScore` schema
+defines the body. `vbt/tests/push.rs` compares this example with a real one.
 
-- `PUT /api/v1/video/score` with `{status, observed_at, map_number, teams: [{code, name, score, side}], pause: {kind, reason, since}}`, on every score change, on a pause starting or ending, and every 30 s. `side` is `blue` for the team on the broadcast's left score plate and `red` for the right. The tracker always reports the mapping it is publishing with, so a side correction changes the payload and is published as a new state even at a tied score. `pause` is present only while the broadcast shows a tech pause, naming its kind, reason and start.
-- `status` is `ok` while a map is being read, no suspect score is held, and a read matched within 90 s, including through a detected pause. It is `error` once the map ended, while a suspect hold withholds a change, while a side reversal is pending, while a contender series (consistent reads that disagree with the tracked score) has lasted 20 s with 3 reads, or once no read has matched for 90 s.
-- Auth: at startup the tracker writes a random token to `VIDEO_TOKEN_FILE` (mode 600) and sends it as `X-Video-Token`; the backend compares it with that file. A live run sends the same token when it fetches `GET /api/v1/video/context?codes=<riot codes>` for the series map order. A 404 leaves the strip as the name source, and the context is refreshed every minute.
+```json
+{
+  "status": "ok",
+  "observed_at": 1790501615,
+  "map_number": 2,
+  "teams": [
+    {"code": "EDG", "name": "EDward Gaming", "score": 5, "side": "red"},
+    {"code": "LOUD", "name": "LOUD", "score": 8, "side": "blue"}
+  ],
+  "pause": {"kind": "tech_pause", "since": 120}
+}
+```
+
+- **Request**: `PUT /api/v1/video/score`. Only the answer `204` counts as stored. The tracker gives up
+  after 2 s, logs any other answer, and tries again with the next write.
+- **When**: at once when the score, the status, the map number, a side or the pause changes, and
+  otherwise every 30 s. It writes only while Riot lists the match live, a map is tracked and the stream
+  delivers frames. Nothing announces the end of a match.
+- `observed_at` is the time of the write in Unix seconds.
+- `teams` is sorted by code. `side` is `blue` for the team on the broadcast's left score plate and `red`
+  for the right, as the tracker publishes it, so a side correction is a new state even at a tied score.
+- `pause` is present from a `tech_pause`, a `timeout` or a `halftime` until play returns. `since` is
+  seconds since the tracker started, not Unix time: it only tells two pauses apart. A `reason` can
+  follow; no overlay template reads one yet.
+- `status` is `ok` while a read has matched within 90 s, or a pause is on. It is `error` once the map
+  has ended, while a suspect score is held, while a side reversal is pending, while consistent reads
+  have disagreed with the tracked score for 20 s (at least 3 of them), and after 90 s without a match.
+  A pause lifts only the last of these.
+- A body with `error` still carries a score: the last tracked one, during a hold the one before it, and
+  during a pending reversal the last published score and sides. While a reversal is pending on a map
+  that has not been published yet, nothing is written.
+- **Auth**: at startup the tracker writes a random token to `VIDEO_TOKEN_FILE` (mode 600) and sends it as
+  `X-Video-Token`; the backend compares it with that file. A live run sends the same token when it
+  fetches `GET /api/v1/video/context?codes=<riot codes>` for the series map order. A 404 leaves the
+  strip as the name source, and the context is refreshed every minute.
 
 ## Known limits
 
 - If Riot initially reports swapped sides, a wrong winner can be published until Riot
   reverses them (3 m 39 s in the worst observed reversal), or for the whole map if Riot
-  never reverses a wrong attribution. The correction publishes the corrected score as a
+  never reverses a wrong attribution, or reverses it too late: a reversal still pending when
+  the map ends is never applied. The correction publishes the corrected score as a
   new state, which replaces the wrong one; it cannot take back the publications already
   sent. A reversal is applied only after Riot has reported it for
   120 s, so corrections land about two minutes after Riot reports them, and the tracker
@@ -150,9 +188,12 @@ schema defines the body.
   in-progress game with explicit sides, this match's tags in Riot's order, a stable non-zero
   score, and a strip that names the game and agrees with the series map order). Until then
   nothing is published for that map. A strip that names nothing cannot join, and a pause
-  overlay resets the series, so a mid-map start around a pause can take up to 60 s of
+  overlay resets the series, so a mid-map start around a pause takes at least 60 s of
   unpaused reads to adopt. A team whose tag the OCR cannot read on that broadcast, and has
   no learned crop for, cannot join either.
+- A map stays untracked, and unpublished, while neither strip reader can read its name (a new
+  HUD, a covered strip). Only a map whose 0-0 the tracker sees can take its name from the series
+  map order instead.
 - Only one stream at a time, so one live match.
 
 ## Licence

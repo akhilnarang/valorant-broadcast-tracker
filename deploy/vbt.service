@@ -8,8 +8,8 @@ StartLimitBurst=5
 [Service]
 Type=simple
 WorkingDirectory=%h/vbt
-# Point this at the backend's Unix socket.
-Environment=BACKEND_SOCKET=/path/to/backend.sock
+# Point this at the backend's Unix socket. launch-primary.sh exits while it is unset.
+#Environment=BACKEND_SOCKET=/path/to/backend.sock
 ExecStart=%h/vbt/launch-primary.sh
 Restart=always
 RestartSec=5s
