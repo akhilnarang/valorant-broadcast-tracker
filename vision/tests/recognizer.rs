@@ -4,10 +4,12 @@ mod common;
 
 use common::{frames_dir, load_named};
 use vbt_vision::frame::Frame;
+use vbt_vision::plates::PlateReader;
 use vbt_vision::recognizer::Recognizer;
 use vbt_vision::regions::{
     MAP_STRIP, MAP_STRIP_WIDTH, PAUSE_CARD, PAUSE_HEADER, SCORE_LEFT, SCORE_RIGHT,
 };
+use vbt_vision::templates::Templates;
 
 /// The classifier must read the fixture plates at or above the trust floor, and
 /// the strip reader must name the map on a gameplay frame and stay silent when the
@@ -21,6 +23,26 @@ fn test_plates_and_map_strip() {
     let right = recognizer.score(&summit.crop(SCORE_RIGHT));
     assert_eq!(left, Some(12), "summit left");
     assert_eq!(right, Some(4), "summit right");
+    // The classifier gives this real 8 only 0.964, so a higher trust floor would lose it.
+    let ge_vit = load_named(&frames_dir(), "ge-vit-abyss-4322.jpg");
+    let right = recognizer.score(&ge_vit.crop(SCORE_RIGHT));
+    assert_eq!(right, Some(8), "ge vs vit right");
+
+    // The trust floors rest on the exact pixel arithmetic. A clean plate hides a threshold that
+    // is off by one, but the two confidences of this highlight clip's crop move with that too, as
+    // they do with the autocontrast, the resampler and the correlation.
+    let plate = load_named(&frames_dir(), "falsegame-084605.png").crop(SCORE_LEFT);
+    let templates = Templates::load_embedded().expect("load templates");
+    let classifier = PlateReader::new().expect("load classifier");
+    for (confidence, want) in [
+        (templates.read_score(&plate).confidence, 0.744_044_989_841),
+        (classifier.score(&plate).confidence, 0.459_783_202_114),
+    ] {
+        assert!(
+            (confidence - want).abs() < 1e-9,
+            "{confidence} is not {want}"
+        );
+    }
 
     let strip = summit.crop_raw(MAP_STRIP);
     assert_eq!(recognizer.map(&strip), "Summit", "summit strip");
@@ -165,7 +187,8 @@ fn test_map_strip_rejects_a_name_inside_the_runner_up_margin() {
 
 /// The pause reader must read the overlay phrase at the correlation the detector
 /// was measured at, from the lower-third header or the full-screen half-time card,
-/// and must stay silent on every frame that is not an overlay.
+/// and must stay silent, with room to the 0.6 threshold, on every frame that is not an
+/// overlay.
 #[test]
 fn test_pause_reads_only_pause_overlays() {
     let recognizer = Recognizer::new().expect("load recognizer");
@@ -216,5 +239,6 @@ fn test_pause_reads_only_pause_overlays() {
         let frame = load_named(&frames_dir(), name);
         let (pause, ok) = recognizer.pause(&frame.crop(PAUSE_HEADER), &frame.crop(PAUSE_CARD));
         assert!(!ok, "{name} = {pause:?}, want no pause");
+        assert!(pause.score < 0.5, "{name} = {pause:?}, want it under 0.5");
     }
 }

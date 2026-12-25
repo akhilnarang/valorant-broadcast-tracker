@@ -186,6 +186,7 @@ impl Tracker {
             }
         }
         plate.ok = !plate.left.is_empty() && !plate.right.is_empty() && plate.left != plate.right;
+        // Only when both tags read: a lone `T1` on a caster camera must not be learned.
         if plate.ok
             && ocr.iter().all(|code| !code.is_empty())
             && let Some(plates) = self.plates.as_mut()

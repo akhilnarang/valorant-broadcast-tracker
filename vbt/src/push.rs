@@ -173,6 +173,7 @@ pub struct VideoPause {
     pub kind: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub reason: String,
+    /// Seconds since the tracker started, not Unix time. It only tells two pauses apart.
     pub since: i64,
 }
 

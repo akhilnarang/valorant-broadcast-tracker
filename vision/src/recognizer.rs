@@ -15,14 +15,22 @@ pub const ANCHOR_THRESHOLD: f64 = 0.75;
 /// The gap between the `CURRENT:` template and the map name that follows it.
 pub const NAME_GAP: i64 = 2;
 /// The minimum correlation for accepting a map-name match.
+///
+/// Raising it does not stop a misread: a Haven strip scored 0.58 to 0.72 on Abyss, as true
+/// Abyss strips did. Every new map needs its own template.
 pub const MAP_THRESHOLD: f64 = 0.55;
-/// How far the best map name must beat the runner-up.
+/// How far the best map name must beat the runner-up. It is what separates Summit from
+/// Sunset, whose worst true gap is 0.09.
 pub const MAP_MARGIN: f64 = 0.05;
 /// The minimum correlation for reading a pause overlay's header phrase.
+///
+/// 79 pause frames scored 0.726 or more, and 2,973 other frames 0.583 at most. Another
+/// production's header scores about 0.75.
 pub const PAUSE_THRESHOLD: f64 = 0.60;
 /// How far the best phrase must beat the runner-up.
 pub const PAUSE_MARGIN: f64 = 0.05;
-/// The luma above which a pause header's pixels are taken to be text.
+/// The luma above which a pause header's pixels are taken to be text. Fixed, not Otsu, so
+/// that the phrase keeps its shape under another production's gamma.
 pub const PAUSE_MASK_LEVEL: i64 = 150;
 
 #[derive(Deserialize)]
@@ -318,7 +326,8 @@ impl Template {
 }
 
 /// Cuts a map template at the separator its fixed-width capture picked up after the
-/// name, and at the low-contrast background beyond it.
+/// name, and at the low-contrast background beyond it. With the separator left in, no name
+/// on a plain ticker clears the margin.
 pub(crate) fn trim_separator(tmpl: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
     if tmpl.is_empty() || tmpl[0].is_empty() {
         return tmpl;
