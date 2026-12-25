@@ -736,8 +736,9 @@ const INTERLACED: [u8; 23] = [
     0x40,
 ];
 
-/// Runs `vbt --file` against a mock ffmpeg that captures the thinned bytes.
-fn run_thin_replay(clip: &[u8]) -> Vec<u8> {
+/// Runs `vbt --file` against a mock ffmpeg that captures the thinned bytes, returning the
+/// captured bytes and whether the replay waited at least a second.
+fn run_thin_replay(clip: &[u8]) -> (Vec<u8>, bool) {
     let dir = std::env::temp_dir().join(format!(
         "vbt-thin-{}-{}",
         std::process::id(),
@@ -748,7 +749,7 @@ fn run_thin_replay(clip: &[u8]) -> Vec<u8> {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("clip.ts"), clip).unwrap();
-    program(&dir, "ffmpeg", "exec /bin/cat > fed");
+    program(&dir, "ffmpeg", ": > begun\nexec /bin/cat > fed");
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_vbt"))
         .args(["--file", "clip.ts"])
         .current_dir(&dir)
@@ -757,9 +758,14 @@ fn run_thin_replay(clip: &[u8]) -> Vec<u8> {
         .status()
         .unwrap();
     let fed = std::fs::read(dir.join("fed")).unwrap();
+    let [begun, ended] =
+        ["begun", "fed"].map(|name| dir.join(name).metadata().unwrap().modified().unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(status.success());
-    fed
+    (
+        fed,
+        ended.duration_since(begun).unwrap() >= Duration::from_secs(1),
+    )
 }
 
 /// Reads the 33-bit PES timestamps (PTS, DTS) from every video PES header in `ts`.
@@ -791,9 +797,10 @@ fn pes_timestamps(ts: &[u8]) -> Vec<(u64, u64)> {
     out
 }
 
-/// Replays a clip of two groups and a keyframe of 1080p, returning the number of stills and the
-/// pictures in showing order. `sps` is the parameter set of the first two groups.
-fn replay_thinned(sps: &[u8]) -> (usize, Vec<u8>) {
+/// Replays a clip of two groups and a keyframe of 1080p, and returns the number of stills that
+/// ffmpeg gets, the pictures by their order of showing, and whether it had to wait a second for
+/// some. It gives no frames. `sps` is the parameter set of the first two groups.
+fn replay_thinned(sps: &[u8]) -> (usize, Vec<u8>, bool) {
     const GROUP: u8 = 20;
     // 9 pictures per second.
     const STEP: u32 = 10_000;
@@ -835,10 +842,15 @@ fn replay_thinned(sps: &[u8]) -> (usize, Vec<u8>) {
         } else {
             &packet
         });
+        // 8 KB more, so that the clip is not read as a whole.
+        for _ in 0..44 {
+            clip.extend([0x47, 0x01, 0x01, 0x10]);
+            clip.extend([shown; 184]);
+        }
     }
     clip.extend(transport_packet(0, 0, &tail));
 
-    let fed = run_thin_replay(&clip);
+    let (fed, waited) = run_thin_replay(&clip);
     let pictures: Vec<u8> = fed
         .windows(8)
         .filter(|w| w[..3] == [0, 0, 1] && w[4..] == [w[4]; 4])
@@ -847,6 +859,7 @@ fn replay_thinned(sps: &[u8]) -> (usize, Vec<u8>) {
     (
         fed.windows(4).filter(|w| *w == [0, 0, 1, 9]).count() - pictures.len(),
         pictures,
+        waited,
     )
 }
 
@@ -857,20 +870,26 @@ fn replay_thinned(sps: &[u8]) -> (usize, Vec<u8>) {
 /// must go on. So must they when the timestamps jump, as where ads were skipped, by the picture
 /// length that the stream declares, and when a keyframe has a PTS before its DTS. The stills
 /// after 39 must be those of its own parameter set, although the keyframe that lets go of it
-/// brings one for larger pictures: with the new set, ffmpeg made a grey frame. High-profile
-/// 720p streams with SPS scaling matrices must still get stills. Negative timestamps must clamp
-/// instead of wrapping into 33-bit PES ticks, and streams with >64 KB audio lead, split PES
-/// headers or error-flagged TS packets must still thin.
+/// brings one for larger pictures: with the new set, ffmpeg made a grey frame. A stream too
+/// large for stills must have the first keyframe picked and the pictures whole seconds after it
+/// (0, 9, 18, 27 and 36), and drop an un-delimited keyframe at EOF so a mid-IDR cut does not
+/// emit a damaged pick: with the other picks, vbt and ffmpeg took 52.7 % of the CPU time for a
+/// 1080p60 recording that they took before streams were thinned. ffmpeg must also not get the
+/// pictures of further frames before vbt has a frame: it decoded ahead, so that the replay peaked
+/// at 55 to 58 MB, above half of the memory from before. High-profile 720p streams with SPS
+/// scaling matrices must still get stills, and interlaced 720p streams must stay unanchored
+/// without stills. Negative timestamps must clamp instead of wrapping into 33-bit PES ticks, and
+/// streams with >64 KB audio lead, split PES headers or error-flagged TS packets must still thin.
 #[test]
 fn test_replay_thins_to_the_pictures_the_frames_need() {
     let small_expected = vec![
         0, 2, 4, 6, 8, 10, 12, 14, 13, 20, 22, 24, 26, 28, 30, 32, 31, 34, 36, 38, 39, 40,
     ];
     // Four stills each after 4, 22 and 39, and three after 13 and 31, which follow 14 and 32.
-    assert_eq!(replay_thinned(&SET), (18, small_expected.clone()));
+    assert_eq!(replay_thinned(&SET), (18, small_expected.clone(), false));
     assert_eq!(
         replay_thinned(&HIGH_SCALING),
-        (18, small_expected),
+        (18, small_expected, false),
         "High-profile 720p with SPS scaling matrix must still make stills"
     );
     assert_eq!(
@@ -881,8 +900,21 @@ fn test_replay_thins_to_the_pictures_the_frames_need() {
                 0, 2, 4, 6, 8, 10, 12, 14, 13, 16, 18, 20, 22, 24, 26, 28, 30, 32, 31, 34, 36, 38,
                 39, 40,
             ],
+            false
         ),
-        "interlaced 720p must make no stills and stay unanchored"
+        "interlaced 720p must make no stills and stay unanchored without waiting"
+    );
+    assert_eq!(
+        replay_thinned(&[&SET[..8], &LARGE, &SET[9..]].concat()),
+        (
+            0,
+            vec![
+                0, 2, 4, 6, 8, 10, 9, 12, 14, 16, 18, 20, 22, 24, 26, 28, 27, 30, 32, 34, 36, 38,
+                39,
+            ],
+            true
+        ),
+        "1080p must anchor, pace, and drop an un-delimited EOF keyframe"
     );
 
     // Negative output timestamps (PTS = DTS - 2s and repeated -50ms DTS steps at t = 10h) must
@@ -899,7 +931,7 @@ fn test_replay_thins_to_the_pictures_the_frames_need() {
         data.extend([0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, i as u8, i as u8]);
         neg_clip.extend(transport_packet(pts, dts, &data));
     }
-    let fed = run_thin_replay(&neg_clip);
+    let (fed, _) = run_thin_replay(&neg_clip);
     let stamps = pes_timestamps(&fed);
     assert_ne!(stamps.len(), 0);
     for (pts, dts) in stamps {
@@ -958,7 +990,7 @@ fn test_replay_thins_to_the_pictures_the_frames_need() {
         p2.extend(rest);
         split_clip.extend(p2);
     }
-    let fed = run_thin_replay(&split_clip);
+    let (fed, _) = run_thin_replay(&split_clip);
     // Audio packets were stripped (thinned to PAT + PMT + PID 0x100) and all 4 pictures decoded.
     assert!(
         fed.len() < 4096,

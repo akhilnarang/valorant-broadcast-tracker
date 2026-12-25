@@ -6,8 +6,8 @@
 //! between the last pick before a keyframe and that keyframe, and every other stream. ffmpeg
 //! then decodes 12 of 30 pictures a second on the VCT channel, and at least three quarters of
 //! them on channels without non-reference pictures. With low latency these are 9 of 30 and
-//! about half ([`Thinner::anchor`]), and also about half above 720p when the stream is read from
-//! a playlist ([`Thinner::anchor_large`]).
+//! about half ([`Thinner::anchor`]), and streams larger than 720p can be anchored on their own
+//! ([`Thinner::anchor_large`]).
 //!
 //! ffmpeg lets go of a pick only when it has later pictures. It gets small ones made here, so
 //! that it need not decode real ones for that or wait for them.
@@ -111,7 +111,7 @@ pub struct Thinner {
     /// otherwise move away from the picks. A keyframe further off changes nothing.
     ///
     /// This is for low-latency streams. In others a segment comes as a whole, and a score that
-    /// changes in its last second would wait for the next one. A replay keeps its frames.
+    /// changes in its last second would wait for the next one.
     pub anchor: bool,
     /// Whether to anchor streams whose pictures are larger than `MOST_BLOCKS` (above 720p, where
     /// no stills are made). Live without low latency, a change is then seen 0.5 s later on
@@ -236,6 +236,15 @@ impl Thinner {
         input.drain(..at);
         self.input = input;
         mem::take(&mut self.output)
+    }
+
+    /// How many frames ffmpeg can make of what was returned so far, or 0 unless the stream's
+    /// parameter set says pictures are larger than `MOST_BLOCKS`.
+    pub fn frames(&self) -> i64 {
+        if !self.sequence.large {
+            return 0;
+        }
+        (self.end / CLOCK - 1 - i64::from(self.after > 0 || self.long)).max(0)
     }
 
     /// Returns what is left to decode at the end of the stream.

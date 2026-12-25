@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
@@ -41,6 +41,8 @@ pub const ROWS: [Range<usize>; 3] = [0..2 * STRIP, 6 * STRIP..8 * STRIP, 21 * ST
 const ONE_THREAD: [&str; 2] = ["-threads", "1"];
 /// What a pipe holds.
 pub(crate) const PIPE_BYTES: usize = 1 << 16;
+/// How long a replay waits for a frame before it gives ffmpeg more pictures.
+const FRAME_WAIT: Duration = Duration::from_secs(1);
 /// How long without a frame counts as a stalled stream. No frames arrive during an ad break,
 /// so one this long counts as a stall.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -146,7 +148,7 @@ pub fn open_stream(runtime: &Handle, url: &str) -> io::Result<Connection> {
 }
 
 /// Starts the decode of a file. A transport stream is thinned like the live one.
-pub fn open_file(path: &str) -> io::Result<(Child, ChildStdout)> {
+pub fn open_file(path: &str, received: Receiver<()>) -> io::Result<(Child, ChildStdout)> {
     if path
         .rsplit_once('.')
         .is_none_or(|(_, extension)| extension != "ts")
@@ -156,7 +158,7 @@ pub fn open_file(path: &str) -> io::Result<(Child, ChildStdout)> {
     let file = File::open(path)?;
     let (decoder, input, frames) = spawn_piped_decoder()?;
     std::thread::spawn(move || {
-        if let Err(error) = feed_file(file, input)
+        if let Err(error) = feed_file(file, input, &received)
             && error.kind() != io::ErrorKind::BrokenPipe
         {
             tracing::warn!(%error, "reading the file failed");
@@ -165,13 +167,30 @@ pub fn open_file(path: &str) -> io::Result<(Child, ChildStdout)> {
     Ok((decoder, frames))
 }
 
-fn feed_file(mut file: File, mut decoder: ChildStdin) -> io::Result<()> {
+/// Writes a file through the thinner to ffmpeg. Above 720p it waits after the pictures of each
+/// frame until that frame is received: ffmpeg would otherwise decode the next ones while it
+/// scales the frame, and it keeps the memory for them.
+fn feed_file(mut file: File, mut decoder: ChildStdin, received: &Receiver<()>) -> io::Result<()> {
     let mut thinner = Thinner::default();
+    thinner.anchor_large = true;
     let mut buf = vec![0; PIPE_BYTES];
+    let mut received_count = 0i64;
+    let mut waited = 2i64;
     loop {
         match file.read(&mut buf)? {
             0 => return decoder.write_all(&thinner.finish()),
             read => decoder.write_all(&thinner.push(&buf[..read]))?,
+        }
+        received_count += received.try_iter().count() as i64;
+        // ffmpeg gives the first frame only when it has looked at a second of pictures, so the
+        // first wait is for the third one. A timed-out wait raises the floor without counting as
+        // received, so a delayed receipt cannot be counted twice.
+        while thinner.frames() > waited.max(received_count) {
+            match received.recv_timeout(FRAME_WAIT) {
+                Ok(()) => received_count += 1,
+                Err(RecvTimeoutError::Timeout) => waited = thinner.frames(),
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
         }
     }
 }
@@ -360,7 +379,8 @@ pub fn consume(
 
 /// Feeds a local file through the same decode pipeline as the live stream.
 pub fn replay(cancel: &CancellationFlag, tracker: &mut Tracker, path: &str) -> io::Result<()> {
-    let (decoder, frames) = open_file(path)?;
+    let (receipts, received) = channel();
+    let (decoder, frames) = open_file(path, received)?;
     let mut pipeline = Pipeline(vec![decoder]);
     let (rx, spent, reader) = frame_reader(Box::new(frames));
     tracing::info!(file = path, "replay start");
@@ -374,6 +394,7 @@ pub fn replay(cancel: &CancellationFlag, tracker: &mut Tracker, path: &str) -> i
         }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Ok(frame)) => {
+                let _ = receipts.send(());
                 tracker.step(second, &frame);
                 let _ = spent.send(frame.pix);
                 second += 1;

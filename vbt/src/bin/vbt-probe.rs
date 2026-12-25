@@ -15,6 +15,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::mpsc::channel;
 
 use clap::Parser;
 use serde_json::json;
@@ -90,8 +91,9 @@ fn run(args: &Args) -> Result<(), String> {
     let Some(video) = &args.video else {
         return Err("--rgb or --video is required".to_string());
     };
+    let (receipts, received) = channel();
     let (mut decoder, mut frames) =
-        open_file(&video.display().to_string()).map_err(|e| format!("ffmpeg: {e}"))?;
+        open_file(&video.display().to_string(), received).map_err(|e| format!("ffmpeg: {e}"))?;
     let name = video
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -99,6 +101,7 @@ fn run(args: &Args) -> Result<(), String> {
     let mut second = 0i64;
     let mut buf = Vec::new();
     while let Ok(frame) = read_frame(&mut frames, buf) {
+        let _ = receipts.send(());
         print_line(
             &name,
             second,
