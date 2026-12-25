@@ -220,8 +220,10 @@ fn test_failed_stream_open_records_stream_failed() {
 /// or the page is not Twitch's. Of a low-latency stream ffmpeg must get no picture that a frame
 /// at each keyframe and one a second later do not need, also after many groups of 2.002 s. A
 /// keyframe of over 64 KB must get one more still there, without which ffmpeg held it back for
-/// 0.14 to 0.6 s. Another stream must keep its frames: with those, its scores would come 0.5 s
-/// later.
+/// 0.14 to 0.6 s. An ordinary stream that no stills are made for must get the same frames: with
+/// its own, vbt and ffmpeg took 56.8 % of the CPU time at 1080p60 that they took before streams
+/// were thinned, and 44.1 % with low latency. One with stills must keep its frames: with the
+/// others, its scores would come 0.5 s later.
 #[test]
 fn test_live_feeds_broadcast_segments_without_ads() {
     const LIVE: &str = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n\
@@ -230,14 +232,17 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         #EXT-X-MAP:URI=\"header\"\n\
         #EXT-X-PROGRAM-DATE-TIME:2026-12-23T20:00:00Z\n\
         #EXTINF:0.250,live\n1\n#EXTINF:0.250,live\n2\n#EXTINF:0.250,\n3\n#EXTINF:0.250,live\n4\n";
-    const CLIP: &str = "#EXTM3U\n#EXTINF:14.014,live\nclip\n#EXT-X-ENDLIST\n";
+    const LARGE: &str = "#EXTM3U\n#EXTINF:6.006,live\nlarge\n";
+    const SMALL: &str = "#EXTINF:8.008,live\nsmall\n#EXT-X-ENDLIST\n";
     // In groups of 2.002 s, every picture a reference.
     const GROUP: u8 = 18;
     const PICTURES: u8 = 7 * GROUP;
-    // From here on the parameter set lets stills be made, and the keyframes are over 64 KB.
+    // From here on, in the segment of small pictures, the parameter set lets stills be made, and
+    // the keyframes are over 64 KB.
     const STILLS: u8 = 3 * GROUP;
-    let mut clip = Vec::new();
+    let [mut large, mut small] = [Vec::new(), Vec::new()];
     for at in 0..PICTURES {
+        let clip = if at < STILLS { &mut large } else { &mut small };
         let unit = if at % GROUP == 0 { 0x65 } else { 0x41 };
         let long = unit == 0x65 && at >= STILLS;
         let time = 900_000 + 10_010 * u32::from(at);
@@ -293,12 +298,14 @@ fn test_live_feeds_broadcast_segments_without_ads() {
                     ("200 OK", renditions.clone().into())
                 }
                 "/live.m3u8" => ("200 OK", playlists.next().unwrap().into()),
-                "/clip.m3u8" => ("200 OK", CLIP.into()),
+                "/large.m3u8" => ("200 OK", format!("{LARGE}#EXT-X-ENDLIST\n").into()),
+                "/small.m3u8" => ("200 OK", SMALL.into()),
                 "/low-latency.m3u8" => (
                     "200 OK",
-                    format!("{CLIP}#EXT-X-TWITCH-PREFETCH:missing\n").into(),
+                    format!("{LARGE}{SMALL}#EXT-X-TWITCH-PREFETCH:missing\n").into(),
                 ),
-                "/clip" => ("200 OK", clip.clone()),
+                "/large" => ("200 OK", large.clone()),
+                "/small" => ("200 OK", small.clone()),
                 "/missing" => ("404 Not Found", Vec::new()),
                 segment => ("200 OK", segment.into()),
             };
@@ -341,14 +348,15 @@ fn test_live_feeds_broadcast_segments_without_ads() {
     let mut runs = Vec::new();
     const PAGE: &str = "https://www.twitch.tv/channel";
     const OTHER_PAGE: &str = "https://example.invalid/live";
-    // The frames show the pictures 4 and 13 of a group of the clip, or 0 and 9. Two more push
-    // out each, or two stills, and three stills a keyframe of over 64 KB.
+    // The frames show the pictures 4 and 13 of a group, or 0 and 9. Two more push out each, or
+    // two stills, and three stills a keyframe of over 64 KB.
     for (page, resolved, passed) in [
         (PAGE, None, None),
         (PAGE, Some("live"), None),
         (OTHER_PAGE, Some("live"), None),
-        (OTHER_PAGE, Some("clip"), Some((16, 16))),
-        (OTHER_PAGE, Some("low-latency"), Some((12, 20))),
+        (OTHER_PAGE, Some("small"), Some((STILLS..PICTURES, 16, 16))),
+        (OTHER_PAGE, Some("large"), Some((0..STILLS, 12, 0))),
+        (OTHER_PAGE, Some("low-latency"), Some((0..PICTURES, 12, 20))),
     ] {
         if let Some(name) = resolved {
             let answer = format!(r#"{{"type":"hls","url":"http://{address}/{name}.m3u8"}}"#);
@@ -386,9 +394,9 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(loads.get(), 5, "a stream was read without the readers");
+    assert_eq!(loads.get(), 6, "a stream was read without the readers");
     for (read, kinds, passed) in runs {
-        if let Some((passed, stills)) = passed {
+        if let Some((sent, passed, stills)) = passed {
             let pictures: Vec<u8> = read
                 .windows(6)
                 .filter(|w| w[..3] == [0, 0, 1] && [0x65, 0x41].contains(&w[3]) && w[4] == w[5])
@@ -397,9 +405,9 @@ fn test_live_feeds_broadcast_segments_without_ads() {
             // The end of the stream passes on the rest.
             let needed = |at: &u8| {
                 let passed = if *at < STILLS { passed } else { passed - 2 };
-                at % GROUP < passed || *at >= PICTURES - GROUP
+                at % GROUP < passed || *at >= sent.end - GROUP
             };
-            let wanted: Vec<u8> = (0..PICTURES).filter(needed).collect();
+            let wanted: Vec<u8> = sent.clone().filter(needed).collect();
             assert_eq!(pictures, wanted);
             assert_eq!(
                 read.windows(4).filter(|w| *w == [0, 0, 1, 9]).count() - pictures.len(),
