@@ -31,7 +31,7 @@ pinned binaries and exit if either one resolves anywhere else or if ffmpeg lacks
 - `~/vbt/tools/bin/streamlink`: streamlink 8.6.2 in a venv. 8.6.2 fixes
   GHSA-j7pf-m7gx-jr33 (local file read via `file://` in DASH `Location` tags), so do not
   use 8.6.1 or older.
-- `~/vbt/ffmpeg`: ffmpeg 7.0.2, built with only what vbt uses (see [First install](#first-install)).
+- `~/vbt/ffmpeg`: ffmpeg 7.0.2, built by `deploy/build-ffmpeg.sh` with only what vbt uses.
   It takes about 12 MB of RSS less than a full static build, which works as well, at the same speed.
   It decodes only H.264 in MPEG-TS or MP4, which is what Twitch and YouTube send live. streamlink
   needs a full build to join separate video and audio streams, which live streams do not have.
@@ -64,26 +64,17 @@ the directory breaks them. Upgrade streamlink in place and restart the unit.
 
 ## First install
 
-Start in a checkout of this repository:
+Start in a checkout of this repository. Building ffmpeg needs `curl`, `xz`, `gcc`, `make` and
+`nasm`, and takes a minute or two:
 
 ```sh
 mkdir -p ~/vbt ~/.config/systemd/user
 cp deploy/vbt.service ~/.config/systemd/user/
+deploy/build-ffmpeg.sh
 cd ~/vbt && uv venv --python 3.11 tools
 uv pip install --python tools/bin/python "streamlink==8.6.2"
 systemctl --user daemon-reload
 systemctl --user enable vbt.service
-```
-
-Build ffmpeg in its unpacked 7.0.2 source. That needs `gcc`, `make` and `nasm`:
-
-```sh
-./configure --disable-everything --disable-autodetect --disable-network --disable-doc \
-  --disable-ffplay --disable-ffprobe --extra-ldflags=-static \
-  --enable-protocol=pipe,file --enable-demuxer=mpegts,mov --enable-parser=h264 \
-  --enable-decoder=h264 --enable-filter=fps,scale,format,untile,select,copy \
-  --enable-encoder=rawvideo --enable-muxer=rawvideo
-make -j4 ffmpeg && cp ffmpeg ~/vbt/ffmpeg
 ```
 
 Uncomment `Environment=BACKEND_SOCKET=` in `~/.config/systemd/user/vbt.service`, set it to the
@@ -106,10 +97,9 @@ sleep 20                                         # longer than the unit's Restar
 systemctl --user show vbt.service -p NRestarts   # expect 0
 ```
 
-If the `configure` line under [First install](#first-install) is not the one `~/vbt/ffmpeg` was built
-with, build ffmpeg again and copy it before the restart. vbt gets no frames from an ffmpeg without the
-`select` or `copy` filter, so the launch script exits then: `NRestarts` rises, and the reason is in
-`journalctl --user -u vbt.service`.
+If `deploy/build-ffmpeg.sh` has changed since `~/vbt/ffmpeg` was built, run it again before the
+restart. vbt gets no frames from an ffmpeg without the `select` or `copy` filter, so the launch
+script exits then: `NRestarts` rises, and the reason is in `journalctl --user -u vbt.service`.
 
 Before a release that changes what vbt reads, run the new build next to the live writer during a
 match and compare the two ledgers. Give it `--shadow` and an `--events-file` and `--tag-crops` of
