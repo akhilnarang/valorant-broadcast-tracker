@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
@@ -280,17 +281,14 @@ async fn read(source: &str, decoder: &mut Decoder) -> io::Result<bool> {
 /// channel that is not live is `NotFound`.
 async fn resolve(source: &str) -> io::Result<Found> {
     let (live, id) = page(source).ok_or_else(|| io::Error::other("not a channel or a video"))?;
-    let mut headers = HeaderMap::from_iter([(USER_AGENT, HeaderValue::from_static(BROWSER))]);
     let (grant, path, [signature_name, token_name]) = if live {
-        headers.insert(REFERER, HeaderValue::from_static(PLAYER));
-        headers.insert(ORIGIN, HeaderValue::from_static(PLAYER));
         let path = format!("api/v2/channel/hls/{}", id.to_lowercase());
         ("streamPlaybackAccessToken", path, ["sig", "token"])
     } else {
         let path = format!("vod/v2/{id}");
         ("videoPlaybackAccessToken", path, ["nauthsig", "nauth"])
     };
-    let client = client(headers)?;
+    let client = twitch_client(live)?;
     let api = |address: &str| std::env::var(API_VARIABLE).unwrap_or_else(|_| address.to_string());
 
     let answer: Value = client
@@ -386,8 +384,41 @@ async fn resolve_with_streamlink(source: &str) -> io::Result<Option<Found>> {
     Ok(Some((client(headers)?, url, None)))
 }
 
+/// Reuses the Twitch client across reconnects so TLS state and keep-alive pools stay warm.
+fn twitch_client(live: bool) -> io::Result<Client> {
+    static LIVE: OnceLock<Client> = OnceLock::new();
+    static VOD: OnceLock<Client> = OnceLock::new();
+    cached_client(if live { &LIVE } else { &VOD }, || {
+        let mut headers = HeaderMap::from_iter([(USER_AGENT, HeaderValue::from_static(BROWSER))]);
+        if live {
+            headers.insert(REFERER, HeaderValue::from_static(PLAYER));
+            headers.insert(ORIGIN, HeaderValue::from_static(PLAYER));
+        }
+        headers
+    })
+}
+
 /// The client for one connection, which sends `headers` with every request.
 fn client(headers: HeaderMap) -> io::Result<Client> {
+    if headers.is_empty() {
+        static DEFAULT: OnceLock<Client> = OnceLock::new();
+        return cached_client(&DEFAULT, HeaderMap::new);
+    }
+    build_client(headers)
+}
+
+fn cached_client(
+    slot: &OnceLock<Client>,
+    headers: impl FnOnce() -> HeaderMap,
+) -> io::Result<Client> {
+    if let Some(cached) = slot.get() {
+        return Ok(cached.clone());
+    }
+    let built = build_client(headers())?;
+    Ok(slot.get_or_init(|| built).clone())
+}
+
+fn build_client(headers: HeaderMap) -> io::Result<Client> {
     Client::builder()
         .default_headers(headers)
         .connect_timeout(TIMEOUT)
