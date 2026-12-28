@@ -530,8 +530,8 @@ async fn test_publish_times_out_on_hung_backend() {
     let elapsed = start.elapsed();
     assert!(error.is_err(), "a hung backend was accepted");
     assert!(
-        elapsed >= Duration::from_secs(1) && elapsed <= Duration::from_secs(5),
-        "publish took {elapsed:?}, want about the 2s timeout"
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4),
+        "publish took {elapsed:?}, want the README's 2 s"
     );
     drop(release);
     let _ = std::fs::remove_dir_all(&dir);
@@ -596,14 +596,17 @@ fn test_config_from_env() {
     // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::set_var("BACKEND_SOCKET", "/run/override.sock");
+        std::env::set_var("VIDEO_TOKEN_FILE", "override-token");
     }
     let config = Config::from_env();
     // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::remove_var("BACKEND_SOCKET");
+        std::env::remove_var("VIDEO_TOKEN_FILE");
     }
     assert_eq!(
-        config.socket, "/run/override.sock",
+        (config.socket.as_str(), config.token_file.as_str()),
+        ("/run/override.sock", "override-token"),
         "environment must win over .env"
     );
 }

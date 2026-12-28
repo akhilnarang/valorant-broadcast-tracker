@@ -662,6 +662,22 @@ fn test_verbose_logs_debug_lines() {
             }
         }
     }
+
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_vbt"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    let scripts = [
+        include_str!("../../deploy/launch-primary.sh"),
+        include_str!("../../deploy/launch.sh"),
+    ];
+    for word in scripts.concat().split_whitespace() {
+        assert!(
+            !word.starts_with("--") || help.split_whitespace().any(|flag| flag == word),
+            "deploy/ passes {word}, which vbt does not have"
+        );
+    }
 }
 
 /// One picture's PES packet in one transport packet.

@@ -332,8 +332,9 @@ def asset_rules(texts: dict[str, str]):
         yield f"{pause_where}: this table and {pauses} differ: {sorted(held ^ sourced)}"
     for phrase in phrases:
         where = f"{PAUSES}:1: {phrase['text']}"
-        if phrase["kind"] not in {"halftime", "tech_pause", "timeout"}:
-            yield f"{where}: kind {phrase['kind']!r} is not in the push contract"
+        for doc in ("README.md", "docs/ledger.md"):
+            if f"`{phrase['kind']}`" not in texts[doc]:
+                yield f"{where}: kind {phrase['kind']!r} is not in {doc}"
         if any(value not in (0, 1) for row in phrase["rows"] for value in row):
             yield f"{where}: is not binary"
 

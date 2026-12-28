@@ -13,7 +13,7 @@ The five digits in a glyph's file name are the second it was cut from.
 
 ## digits_lr.bin
 
-`vision/tools/train_digits.py` rebuilds it from the archive it pins.
+`vision/tools/train_digits.py` built it and names its sources.
 
 ## strip_templates.json
 

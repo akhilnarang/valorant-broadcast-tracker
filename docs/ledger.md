@@ -32,7 +32,7 @@ An audit key is also on every other line about a tracked map in a `--shadow` run
 | `exact` | bool | `map_end` | only when the broadcast never showed the final score. `true`: Riot confirmed the team at match point, and `score` includes the last round. `false`: `score` is the last one seen, and with `source` `next_map` the winner can be a guess, or `""`. A later `map_end` for the same map corrects it |
 | `pause` | string | `pause_start`, `pause_end` | `tech_pause`, `timeout` or `halftime` |
 | `pause_since` | int | `pause_start`, `pause_end` | the second of the first overlay frame |
-| `reason` | string | `pause_start`, `pause_end` | the overlay's reason. No template reads one yet |
+| `reason` | string | `pause_start`, `pause_end` | the overlay's reason, when a template reads one |
 | `stream` | string | `stream_connect`, `stream_failed` | the URL |
 | `scoreboard` | object | `scoreboard_observation` | `{round_displayed, layout, teams: [{name, score}], players: [{team, name, kda}]}`, left team first. An unread tag is `""`, an unread round or score `null`. A player is listed only when the name and all three numbers were read |
 | `riot_state` | string | audit, `map_start`, `map_join`, `sides_corrected`, `frame_observation` | Riot's state for the game at that second: `unstarted`, `inProgress` or `completed`. The three `riot_` keys are absent when Riot lists neither a state nor sides |
@@ -65,8 +65,6 @@ An audit key is also on every other line about a tracked map in a `--shadow` run
 Without a `map_end`, the last `video_accepted` score is partial.
 
 ## Sources
-
-A kind that is not in this table has no source.
 
 | Source | On | Meaning |
 | --- | --- | --- |

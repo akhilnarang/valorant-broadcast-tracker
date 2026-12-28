@@ -29,7 +29,13 @@ pub fn check(line: &Map<String, Value>, shadow: bool) {
     let [mut kind, source] = ["kind", "source"].map(|key| line[key].as_str().unwrap_or_default());
     assert!(is_kind(kind), "docs/ledger.md has no kind {kind:?}");
     if kind == VIDEO_ACCEPTED {
-        assert!(is_kind(source), "{kind} repeats the unknown {source:?}");
+        let repeats = table("Kinds")
+            .iter()
+            .any(|row| lists(row[1], kind) && lists(row[2], source));
+        assert!(
+            repeats,
+            "docs/ledger.md does not say that {kind} repeats {source:?}"
+        );
         kind = source;
     } else {
         let sources: Vec<&str> = table("Sources")
@@ -66,4 +72,10 @@ pub fn check(line: &Map<String, Value>, shadow: bool) {
             "docs/ledger.md says that {key:?} is {types}, and on {kind} it is {value}"
         );
     }
+    let read = keys.iter().any(|row| lists(row[1], "read_score"));
+    assert_eq!(
+        line.contains_key("read_score"),
+        read,
+        "read_score on {kind}"
+    );
 }

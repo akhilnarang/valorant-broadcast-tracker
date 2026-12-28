@@ -349,16 +349,18 @@ fn test_lower_read_keeps_a_pending_end_armed_and_a_higher_read_clears_it() {
 }
 
 // A replay has no live Riot match, so no reversal can ever arrive; a round must
-// still be emitted the moment it is recorded.
+// still be emitted the moment it is recorded, and nothing published.
 #[test]
 fn test_replay_emits_rounds_without_a_live_riot() {
     let (mut tracker, riot) = test_tracker();
     {
         let mut state = riot.get();
-        state.live = false;
-        state.event = false;
+        state.event = true;
+        state.match_id.clear();
     }
-    tracker.map_order = Some(Box::new(FakeMapOrder::new(&[("match", &["Split"])])));
+    let publisher = FakePublisher::new(true);
+    tracker.publish = Some(Box::new(publisher.clone()));
+    tracker.map_order = Some(Box::new(FakeMapOrder::new(&[("unknown", &["Split"])])));
     tracker.recognizer = Some(Box::new(StubRecognizer::new("")));
     let events = capture(&mut tracker);
 
@@ -379,6 +381,7 @@ fn test_replay_emits_rounds_without_a_live_riot() {
         .iter()
         .any(|event| event.kind == "round" && event.second == 12 && event.winner == "LOUD");
     assert!(found, "want the round emitted at once");
+    assert_eq!(publisher.get().scores.len(), 0, "published a replay");
 }
 
 /// A tag OCR that reads TL left and G2 right on its first call and nothing after.
@@ -1721,6 +1724,10 @@ fn test_publication_rules() {
         reversal_since: Some(100),
         ..run.clone()
     };
+    let unwritten = MapRun {
+        map_number: 2,
+        ..reversed.clone()
+    };
     for (name, changed, paused, second, status) in [
         ("90 s unread", run.clone(), false, 190, Status::Ok),
         ("91 s unread", run.clone(), false, 191, Status::Error),
@@ -1732,6 +1739,7 @@ fn test_publication_rules() {
         ("held in a pause", held, true, 101, Status::Error),
         ("ended in a pause", ended, true, 101, Status::Error),
         ("reversed in a pause", reversed, true, 101, Status::Error),
+        ("reversed, unwritten", unwritten, false, 101, Status::Ok),
     ] {
         let (mut tracker, _) = test_tracker();
         let publisher = FakePublisher::new(true);

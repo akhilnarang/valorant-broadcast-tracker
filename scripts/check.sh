@@ -2,10 +2,9 @@
 # Runs every check that CI runs, or only the steps given as arguments, and lists the failed
 # ones at the end:
 #
-#   scripts/check.sh [fmt] [clippy] [doc] [tests] [rules] [commits] [python] [shell] [workflow]
+#   scripts/check.sh [STEP]...
 #
-# `tests` needs curl and zstd, and the last three steps need uv. The commits after BASE
-# (default origin/master) are the pull request.
+# It needs curl, zstd and uv. The commits after BASE (default origin/master) are the pull request.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
