@@ -382,18 +382,24 @@ struct Image {
     /// sums over it fit 16 bits.
     pixels: Vec<u8>,
     unit: i64,
-    /// The [`integral`] images of the gray levels and of their squares.
+    /// The [`integral`] images of the gray levels and, for non-binary images, of their squares.
     sums: Vec<i64>,
     squares: Vec<i64>,
 }
 
 impl Image {
     fn new(pixels: Vec<u8>, w: usize, unit: i64) -> Image {
+        // For a 0/1 mask, every pixel's squared value is `value * unit`, so `sums` suffices.
+        let squares = if pixels.iter().all(|&v| v <= 1) {
+            Vec::new()
+        } else {
+            integral(&pixels, w, |v| (v * unit).pow(2))
+        };
         Image {
             w: w as i64,
             h: pixels.len().checked_div(w).unwrap_or(0) as i64,
             sums: integral(&pixels, w, |v| v * unit),
-            squares: integral(&pixels, w, |v| (v * unit).pow(2)),
+            squares,
             pixels,
             unit,
         }
@@ -421,25 +427,36 @@ where
     let x1 = *xs.end().min(&(image.w - tw));
     let y1 = *ys.end().min(&(image.h - th));
     let mut best = (-2.0f64, -1i64, -1i64);
-    if tw == 0 || x1 < x0 {
+    if tw == 0 || x1 < x0 || y1 < y0 {
         return best;
     }
-    let n = tw * th;
-    let window = |table: &[i64], x: i64, y: i64| {
+    let rect = |table: &[i64], rx0: i64, ry0: i64, rx1: i64, ry1: i64| {
         let at = |x: i64, y: i64| table[(y * (image.w + 1) + x) as usize];
-        at(x + tw, y + th) - at(x, y + th) - at(x + tw, y) + at(x, y)
+        at(rx1, ry1) - at(rx0, ry1) - at(rx1, ry0) + at(rx0, ry0)
     };
+    if rect(&image.sums, x0, y0, x1 + tw, y1 + th) == 0 {
+        return (0.0, x0, y0);
+    }
+    let n = tw * th;
     let mut products = vec![S::default(); (x1 - x0 + 1) as usize];
     for y in y0..=y1 {
+        if rect(&image.sums, x0, y, x1 + tw, y + th) == 0 {
+            if 0.0 > best.0 {
+                best = (0.0, x0, y);
+            }
+            continue;
+        }
         products.fill(S::default());
-        for (row, pixels) in image
+        for (dy, (row, pixels)) in image
             .pixels
             .chunks_exact(image.w as usize)
             .skip(y as usize)
             .zip(&template.rows)
+            .enumerate()
         {
-            // Nearly half the rows of a pause mask are blank.
-            if row.iter().fold(0, |bits, v| bits | v) == 0 {
+            if pixels.is_empty()
+                || rect(&image.sums, x0, y + dy as i64, x1 + tw, y + dy as i64 + 1) == 0
+            {
                 continue;
             }
             for &(dx, t) in pixels {
@@ -450,11 +467,26 @@ where
             }
         }
         for (x, &product) in (x0..).zip(&products) {
-            let sum = window(&image.sums, x, y);
+            let sum = rect(&image.sums, x, y, x + tw, y + th);
+            if sum == 0 {
+                if 0.0 > best.0 {
+                    best = (0.0, x, y);
+                }
+                continue;
+            }
             let product: i64 = product.into() * image.unit;
             let score = (n * product - sum * template.sum) as f64
                 / n as f64
-                / ((deviation(sum, window(&image.squares, x, y), n) + 255e-6) * template.norm);
+                / ((deviation(
+                    sum,
+                    if image.squares.is_empty() {
+                        sum * image.unit
+                    } else {
+                        rect(&image.squares, x, y, x + tw, y + th)
+                    },
+                    n,
+                ) + 255e-6)
+                    * template.norm);
             if score > best.0 {
                 best = (score, x, y);
             }
@@ -466,7 +498,8 @@ where
 /// The integral image of `value` over the gray image: entry `(x, y)` of its rows of
 /// `w + 1` is the sum over the pixels above and left of `(x, y)`.
 fn integral(gray: &[u8], w: usize, value: impl Fn(i64) -> i64) -> Vec<i64> {
-    let mut out = vec![0i64; w + 1];
+    let mut out = Vec::with_capacity((gray.len() / w.max(1) + 1) * (w + 1));
+    out.resize(w + 1, 0);
     for row in gray.chunks_exact(w.max(1)) {
         let above = out.len() - w;
         let mut sum = 0;

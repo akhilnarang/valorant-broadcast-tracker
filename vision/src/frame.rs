@@ -120,9 +120,11 @@ impl Frame {
 
     /// The frame's luma as a mask with ones for the pixels brighter than `threshold`.
     pub fn bright_mask(&self, threshold: i64) -> Vec<u8> {
-        let gray = self.gray();
-        gray.iter()
-            .map(|v| u8::from(*v as i64 > threshold))
+        self.pix[..self.w * self.h * 3]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[r, g, b]| u8::from(luma(r, g, b) as i64 > threshold))
             .collect()
     }
 }
