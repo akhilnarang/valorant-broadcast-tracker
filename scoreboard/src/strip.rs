@@ -1,10 +1,10 @@
 //! The `CURRENT: <MAP>` strip name reader: lexicon-constrained CTC over the name window.
 //!
 //! The template matcher in `vbt_vision::recognizer` is a pixel-correlation fallback. Its
-//! margin over the runner-up can collapse when the broadcast's rendering changes (see the
-//! Summit/Sunset case in `docs/scoreboard-native.md`). This reader scores all thirteen map
-//! names as CTC label sequences over the model's per-timestep softmax and accepts the best
-//! only past a likelihood margin, so it needs no per-map asset.
+//! margin over the runner-up can collapse when the broadcast's rendering changes: one Summit
+//! strip beat Sunset by only 0.022. This reader scores all thirteen map names as CTC label
+//! sequences over the model's per-timestep softmax and accepts the best only past a
+//! likelihood margin, so it needs no per-map asset.
 //!
 //! A lexicon score alone cannot tell a map name from arbitrary text: with only known names
 //! as competitors, unknown text still makes its closest name win by the same wide margin
@@ -16,15 +16,11 @@
 //! Geometry: the vision recognizer locates `CURRENT:`, and the name window starts
 //! [`vbt_vision::recognizer::NAME_GAP`] px after it, 12 rows tall, [`NAME_WINDOW`] wide.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-use ort::session::Session;
-
 use vbt_vision::frame::{Frame, Rect};
 use vbt_vision::recognizer::{Anchor, Recognizer};
 
 use crate::ctc;
+use crate::model::Model;
 use crate::tensor::{Crop, timesteps};
 use crate::{Error, dlog};
 
@@ -54,12 +50,13 @@ pub const NAME_ROWS: i64 = 12;
 /// The CTC margin (nats) the best name needs over the runner-up.
 ///
 /// Measured over 4152 real frames: every accepted read scored at least 21.0 nats and every
-/// refused candidate at most 6.4, so this floor sits in an empty band. The margin's job is
-/// to refuse the short names that win a blurry or text-free window (`BIND` is the usual
-/// runner-up).
+/// refused candidate at most 6.4, so this floor sits in an empty band. The two closest maps
+/// are Summit (21.0) and Lotus (21.8). The margin's job is to refuse the short names that
+/// win a blurry or text-free window (`BIND` is the usual runner-up).
 pub const MAP_MARGIN: f64 = 16.0;
 /// The CTC score per character (nats) below which a read is refused: a longer name must
-/// not lose to a short one just because it has more terms to explain.
+/// not lose to a short one just because it has more terms to explain. The worst accepted
+/// read scored -2.74.
 pub const MAP_PER_CHAR: f64 = -3.0;
 /// The `CURRENT:` correlation below which the name read cannot carry the strip alone.
 ///
@@ -106,7 +103,7 @@ pub struct MapRead {
     pub free: String,
     /// `score(free) - score`: how much better the free word explains the window.
     pub free_delta: f64,
-    /// Whether the free word supports the winning name; see [`word_matches`].
+    /// Whether the free word supports the winning name; see `word_matches`.
     pub known: bool,
     /// Whether the name clears every acceptance rule.
     pub accepted: bool,
@@ -130,22 +127,16 @@ fn word_matches(word: &str, word_score: f64, name: &str, name_score: f64) -> boo
     letters(word) == letters(name) || (word_score - name_score).abs() <= FREE_TOLERANCE
 }
 
-/// The strip name reader: one recognition session and the map-name lexicon.
+/// The strip name reader: the recognition model and the map-name lexicon.
 pub struct Reader {
-    session: Mutex<Session>,
-    classes: Vec<char>,
-    index: HashMap<char, usize>,
+    model: Model,
 }
 
 impl Reader {
     /// Loads the embedded model with `threads` intra-op threads.
     pub fn new(threads: usize) -> Result<Reader, Error> {
-        let mut session = crate::model::session(threads)?;
-        let (classes, index) = crate::model::classes(&mut session)?;
         Ok(Reader {
-            session: Mutex::new(session),
-            classes,
-            index,
+            model: Model::shared(threads)?,
         })
     }
 
@@ -159,6 +150,9 @@ impl Reader {
     /// did not rank first. Both paths require the free decode to support the model's
     /// name, so text that is not a map is refused instead of being matched to its
     /// closest name.
+    ///
+    /// When unsure it refuses: a missed read waits for the veto or the next check, but a
+    /// wrong one starts a run under the wrong map.
     pub fn map(&self, vision: &Recognizer, strip: &Frame) -> String {
         let Some(read) = self.read(vision, strip) else {
             return String::new();
@@ -190,16 +184,17 @@ impl Reader {
             .collect();
         let best = ctc::best(
             &probs.0,
-            self.classes.len(),
+            self.model.classes().len(),
             probs.1,
-            &self.index,
+            self.model.index(),
             &candidates,
             true,
         )?;
         let free = self.free_word(&probs.0, probs.1);
-        let free_score = ctc::extension(&free, &self.index)
-            .map(|ext| ctc::score(&probs.0, self.classes.len(), probs.1, &ext))
-            .unwrap_or(f64::NEG_INFINITY);
+        let free_score = ctc::extension(&free, self.model.index())
+            .map_or(f64::NEG_INFINITY, |ext| {
+                ctc::score(&probs.0, self.model.classes().len(), probs.1, &ext)
+            });
         let (upper, display) = MAP_NAMES[best.index];
         let per_char = best.score / upper.chars().count() as f64;
         let known = word_matches(&free, free_score, upper, best.score);
@@ -225,18 +220,17 @@ impl Reader {
         let mut previous = usize::MAX;
         let mut blanks = 0usize;
         for t in 0..t_used {
-            let row = &probs[t * self.classes.len()..][..self.classes.len()];
+            let row = &probs[t * self.model.classes().len()..][..self.model.classes().len()];
             let class = row
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(index, _)| index)
-                .unwrap_or(0);
+                .map_or(0, |(index, _)| index);
             if class == 0 {
                 blanks += 1;
                 continue;
             }
-            if self.classes[class] == ' ' {
+            if self.model.classes()[class] == ' ' {
                 return word;
             }
             if class == previous && blanks == 0 {
@@ -245,7 +239,7 @@ impl Reader {
             if !word.is_empty() && blanks >= FREE_GAP {
                 return word;
             }
-            word.push(self.classes[class]);
+            word.push(self.model.classes()[class]);
             previous = class;
             blanks = 0;
         }
@@ -273,11 +267,7 @@ impl Reader {
                 return None;
             }
         };
-        let mut session = self
-            .session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match crate::model::run(&mut session, 1, crop.width, &crop.data) {
+        match self.model.run(1, crop.width, &crop.data) {
             Ok((probs, t, _)) => Some((probs, t.min(timesteps(crop.width)))),
             Err(error) => {
                 dlog!("strip: name window inference failed: {error}");

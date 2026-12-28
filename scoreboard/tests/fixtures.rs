@@ -1,4 +1,4 @@
-//! §5 verification on the shared fixtures: the three inputs, the null frame, the padding
+//! Verification on the shared fixtures: the three inputs, the null frame, the padding
 //! check, and the `--serve` stdio protocol. The strip name and team tag readers'
 //! contracts run on the shared frames too.
 
@@ -18,6 +18,7 @@ use vbt_vision::regions::MAP_STRIP;
 
 include!("../../testdata/fixture.rs");
 
+/// `tl-g2-r6.png` is TL vs G2 on Abyss: VOD 2890572310 at 15:54:45, 1080p.
 const TL_CONTEXT: &[u8] = include_bytes!("../testdata/tl-g2-context.json");
 const TL_EXPECTED: &[u8] = include_bytes!("../testdata/tl-g2-r6.expected.json");
 const XLG_CONTEXT: &[u8] = include_bytes!("../testdata/xlg-kc-context.json");
@@ -36,7 +37,7 @@ fn context(bytes: &[u8]) -> Context {
     serde_json::from_slice(bytes).expect("context parses")
 }
 
-fn assert_matches(output: &Option<Scoreboard>, expected: &[u8]) {
+fn assert_matches(output: Option<&Scoreboard>, expected: &[u8]) {
     let expected: serde_json::Value = serde_json::from_slice(expected).unwrap();
     let value = serde_json::to_value(output).unwrap();
     assert_eq!(value, expected, "canonical JSON differs");
@@ -92,11 +93,11 @@ fn analyze(bytes: &[u8], context_bytes: &[u8]) -> Option<Scoreboard> {
 #[test]
 fn tl_1080p_and_xlg_720p_match_expected() {
     assert_matches(
-        &analyze(&image_bytes("tl-g2-r6.png"), TL_CONTEXT),
+        analyze(&image_bytes("tl-g2-r6.png"), TL_CONTEXT).as_ref(),
         TL_EXPECTED,
     );
     assert_matches(
-        &analyze(&image_bytes("xlg-kc-r19.jpg"), XLG_CONTEXT),
+        analyze(&image_bytes("xlg-kc-r19.jpg"), XLG_CONTEXT).as_ref(),
         XLG_EXPECTED,
     );
 }
@@ -111,7 +112,7 @@ fn tl_downscaled_to_720p_matches_expected() {
         let frame = Frame::from_rgb_image(&small);
         let mut reader = Reader::new(2).unwrap();
         let scoreboard = reader.analyze(&frame, &context(TL_CONTEXT)).unwrap();
-        assert_matches(&scoreboard, TL_EXPECTED);
+        assert_matches(scoreboard.as_ref(), TL_EXPECTED);
     }
 }
 
@@ -125,10 +126,10 @@ fn non_table_frame_is_null() {
     assert!(scoreboard.is_none(), "start frame must not report a table");
 }
 
-/// Padding must not change which candidate wins each field (§3.1). Absolute CTC
+/// Padding must not change which candidate wins each field. Absolute CTC
 /// scores rise with padding (extra timesteps admit more paths), so a score-normalised
 /// threshold can flip between runs; on the TL fixture the 1080p/720p left tag only clears
-/// `score/len >= -3.0` in the batched run, which is the run §3.1 prescribes and the one
+/// `score/len >= -3.0` in the batched run, which is the run the reader makes and the one
 /// whose output matches the expected JSON. The winner itself is invariant everywhere.
 #[test]
 fn padding_does_not_change_winning_candidates() {
@@ -150,6 +151,17 @@ fn padding_does_not_change_winning_candidates() {
         let ctx = context(context_bytes);
         let mut auto = Reader::with_mode(2, BatchMode::Auto).unwrap();
         auto.analyze(frame, &ctx).unwrap();
+        // The acceptance thresholds were set with this much room over them on these frames.
+        for read in auto.decisions() {
+            let floor = match read.field.split('_').next() {
+                Some("name") => 25.0,
+                Some("kda") => 7.0,
+                Some("round") => 5.0,
+                Some("tag") => 14.0,
+                _ => continue,
+            };
+            assert!(read.margin >= floor, "{read:?}, want a margin of {floor}");
+        }
         let batched: Vec<_> = auto
             .decisions()
             .iter()

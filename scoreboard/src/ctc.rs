@@ -1,4 +1,4 @@
-//! Lexicon-constrained CTC scoring in the log domain, per §3.2.
+//! Lexicon-constrained CTC scoring in the log domain.
 //!
 //! The model never decodes text freely. For each candidate string we build the extended
 //! class sequence `0, c1, 0, c2, ..., cn, 0` and run the forward CTC recursion over the
@@ -174,7 +174,7 @@ mod tests {
     fn too_short_for_word() {
         let probs = [0.5f32, 0.25, 0.25];
         let score = score(&probs, 3, 1, &[0, 1, 0, 2, 0]);
-        assert!(score == f64::NEG_INFINITY);
+        assert_eq!(score, f64::NEG_INFINITY);
     }
 
     #[test]

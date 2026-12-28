@@ -5,7 +5,8 @@ use vbt_vision::learned;
 use vbt_vision::scene::Scene;
 
 use super::{
-    Event, RECOGNIZER_EVERY_SECOND, SCOREBOARD_EVERY_SECONDS, Score, Tracker, advance_of, kind,
+    BROADCAST_TABLE, Event, RECOGNIZER_EVERY_SECOND, SCOREBOARD_EVERY_SECONDS, Score, TAG_REFUSALS,
+    Tracker, advance_of, kind,
 };
 
 impl Tracker {
@@ -99,13 +100,12 @@ impl Tracker {
             right_confidence: plate.right_confidence,
             ..Default::default()
         };
-        let active_matches = self
+        if let Some(run) = self
             .active_run()
-            .is_some_and(|run| run.match_id == event.match_id && !run.ended);
-        if active_matches {
-            let idx = self.active.unwrap();
-            event.map = self.maps[idx].name.clone();
-            event.map_number = self.maps[idx].map_number;
+            .filter(|run| run.match_id == event.match_id && !run.ended)
+        {
+            event.map = run.name.clone();
+            event.map_number = run.map_number;
         } else {
             event.map_number = self.next_map_number("", &event.match_id.clone());
             event.map = self.veto_name(&event.match_id.clone(), event.map_number);
@@ -126,15 +126,16 @@ impl Tracker {
             }
         }
         // A frame's missing evidence must stay missing, not inherit the run's plates.
-        self.deliver(event);
+        self.deliver(&event);
     }
 
     /// Reads both plates from the learned crops, and asks the OCR when they leave a plate
     /// unread and the frame needs tags: while an expected code has no crop at this height,
     /// while the visual sides are unsettled, on the scheduled reads a join counts, and on a
-    /// read that jumps the run by more than one round, which `plates_agree` gates. When the
-    /// OCR reads both tags it teaches the crops each plate they missed, so a code whose
-    /// crops stopped reading (a changed HUD) relearns.
+    /// read that jumps the run by more than one round, which `plates_agree` gates. After
+    /// [`TAG_REFUSALS`] scored reads in a row that named neither code, only the last two count.
+    /// When the OCR reads both tags it teaches the crops each plate they missed, so a code
+    /// whose crops stopped reading (a changed HUD) relearns.
     fn read_plates(
         &mut self,
         second: i64,
@@ -161,8 +162,9 @@ impl Tracker {
             .is_some_and(|run| {
                 have_score && score != run.score && advance_of(run.score, score) != Some(1)
             });
-        let needed = unlearned
-            || self.visual.blue.is_empty()
+        let needed = (have_score
+            && self.tag_refusals < TAG_REFUSALS
+            && (unlearned || self.visual.blue.is_empty()))
             || second % RECOGNIZER_EVERY_SECOND == 0
             || jump;
         if plate.ok || !needed {
@@ -170,6 +172,11 @@ impl Tracker {
         }
         // Both plates are read so the frame can teach the crops.
         let ocr = tags.read(frame, [a, b]);
+        if ocr.iter().any(|code| !code.is_empty()) {
+            self.tag_refusals = 0;
+        } else if have_score {
+            self.tag_refusals += 1;
+        }
         let missed = [plate.left.is_empty(), plate.right.is_empty()];
         for (read, ocr) in [(&mut plate.left, &ocr[0]), (&mut plate.right, &ocr[1])] {
             if read.is_empty() {
@@ -180,6 +187,7 @@ impl Tracker {
             }
         }
         plate.ok = !plate.left.is_empty() && !plate.right.is_empty() && plate.left != plate.right;
+        // Only when both tags read: a lone `T1` on a caster camera must not be learned.
         if plate.ok
             && ocr.iter().all(|code| !code.is_empty())
             && let Some(plates) = self.plates.as_mut()
@@ -250,7 +258,7 @@ impl Tracker {
         let Some(table) = table else {
             return;
         };
-        if table.layout != "broadcast_table" && table.players.is_empty() {
+        if table.layout != BROADCAST_TABLE && table.players.is_empty() {
             return;
         }
         let round = table.round_displayed.unwrap_or(0);

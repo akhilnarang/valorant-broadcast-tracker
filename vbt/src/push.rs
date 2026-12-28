@@ -173,6 +173,7 @@ pub struct VideoPause {
     pub kind: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub reason: String,
+    /// Seconds since the tracker started, not Unix time. It only tells two pauses apart.
     pub since: i64,
 }
 
@@ -381,8 +382,7 @@ fn build_uds_client(socket: &str) -> Result<reqwest::Client, Error> {
 pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The tracker's synchronous publisher: it blocks the frame thread on the async

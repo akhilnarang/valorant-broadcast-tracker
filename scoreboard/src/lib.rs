@@ -4,13 +4,21 @@
 //! detector and no free-text OCR: every cell holds a string from a known set (roster names,
 //! `0`..`99`, `ROUND 1`..`ROUND 50`, the two match tags), so each candidate's CTC
 //! log-likelihood is scored and accepted only past a margin over the runner-up. Team scores
-//! come from the logistic-regression plate reader in `vbt-vision`, not the model.
-//!
-//! See `docs/scoreboard-native.md` in the repository root for the measurements and rules.
+//! come from the logistic-regression plate reader in `vbt-vision`, not the model. Names are
+//! scored against the roster because the broadcast's font is not available and a new roster
+//! has no templates.
 
-pub mod ctc;
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
+mod ctc;
 pub mod geometry;
-pub mod model;
+mod model;
 pub mod reader;
 pub mod schema;
 pub mod strip;
@@ -30,8 +38,8 @@ pub const MODEL_BYTES: &[u8] =
 /// Library error type. The CLI boundary converts these to `Box<dyn Error>`.
 #[derive(Debug)]
 pub enum Error {
-    /// An ONNX Runtime failure (session, tensor, or inference).
-    Ort(String),
+    /// An inference runtime failure (model load or run).
+    Runtime(String),
     /// An image decode failure.
     Image(image::ImageError),
     /// An I/O failure on the frame or context streams.
@@ -49,7 +57,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Ort(e) => write!(f, "vbt-scoreboard: onnxruntime: {e}"),
+            Error::Runtime(e) => write!(f, "vbt-scoreboard: rten: {e}"),
             Error::Image(e) => write!(f, "vbt-scoreboard: image: {e}"),
             Error::Io(e) => write!(f, "vbt-scoreboard: io: {e}"),
             Error::Json(e) => write!(f, "vbt-scoreboard: json: {e}"),
@@ -88,21 +96,27 @@ impl From<vbt_vision::Error> for Error {
     }
 }
 
-impl<R> From<ort::Error<R>> for Error {
-    fn from(value: ort::Error<R>) -> Self {
-        Error::Ort(value.to_string())
+impl From<rten::LoadError> for Error {
+    fn from(value: rten::LoadError) -> Self {
+        Error::Runtime(value.to_string())
     }
 }
 
-/// Debug logging, enabled with `VBT_SCOREBOARD_DEBUG=1`; always to stderr.
-pub(crate) fn debug_enabled() -> bool {
+impl From<rten::RunError> for Error {
+    fn from(value: rten::RunError) -> Self {
+        Error::Runtime(value.to_string())
+    }
+}
+
+/// Whether `VBT_SCOREBOARD_DEBUG=1` asks for the readers' debug lines.
+pub fn debug_enabled() -> bool {
     std::env::var_os("VBT_SCOREBOARD_DEBUG").is_some_and(|v| v != "0")
 }
 
 macro_rules! dlog {
     ($($arg:tt)*) => {
         if $crate::debug_enabled() {
-            eprintln!("vbt-scoreboard: {}", format_args!($($arg)*));
+            tracing::debug!($($arg)*);
         }
     };
 }

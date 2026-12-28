@@ -1,12 +1,11 @@
 //! Learned team tag crops at the source and production frame sizes.
 
-mod common;
-
-use common::fixture;
 use vbt_vision::frame::{Frame, round_half_even};
 use vbt_vision::learned::Crops;
 use vbt_vision::regions::{TEAM_LEFT, TEAM_RIGHT};
 use vbt_vision::resample::{Filter, resize_rgb};
+
+include!("../../testdata/fixture.rs");
 
 /// `testdata/teamplates/<name>` at `width`, scaled as ffmpeg's 720p decode would.
 fn load(name: &str, width: usize) -> Frame {

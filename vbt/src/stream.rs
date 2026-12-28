@@ -1,22 +1,50 @@
-//! The stream pipeline: streamlink piped into ffmpeg for the live stream, a plain ffmpeg decode for
-//! a replay, the source pool, and the frame consumer.
+//! The stream pipeline: the HLS reader feeding ffmpeg for the live stream, the same decode for a
+//! replay, the source pool, and the frame consumer.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
-use std::process::{Child, Command, Stdio};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::ops::Range;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
 use vbt_vision::frame::Frame;
+use vbt_vision::templates::Templates;
 
-use crate::cancel::{CancellationFlag, cancelled, sleep_cancelled_blocking};
+use crate::cancel::{CancellationFlag, cancelled, sleep_cancelled};
+use crate::hls;
+use crate::thin::Thinner;
 use crate::tracker::Riot as RiotSource;
-use crate::tracker::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, Tracker};
+use crate::tracker::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, Tracker, kind};
 
-/// The ffmpeg decode arguments, exact.
-pub const DECODE_VF: &str = "fps=1,scale=1280:720:flags=fast_bilinear,format=rgb24";
-/// How long without a live match before the loop re-checks.
-pub const IDLE_WAIT: Duration = Duration::from_secs(30);
-/// How long without a frame counts as a stalled stream.
+/// The decode's filter, exact but for the frame's size and the number of strips.
+///
+/// `start_time` repeats the first picture for the seconds before it. By default ffmpeg has
+/// frames for those seconds only when there is audio, and they show the first pick. `untile`
+/// cuts each frame into strips, and `select` passes on [`ROWS`]. ffmpeg queues up to eight of
+/// its outputs, which are far less than eight frames this way. It also holds on to its last
+/// output, and a strip that is not a `copy` keeps its whole frame.
+pub const DECODE_VF: &str = "fps=1:start_time=0,scale=WIDTH:HEIGHT:flags=fast_bilinear,format=rgb24,\
+    untile=1xSTRIPS,select='lt(mod(n,STRIPS),2)+between(mod(n,STRIPS),6,7)+gte(mod(n,STRIPS),21)',copy";
+pub const STRIPS: usize = 30;
+/// The rows of a strip.
+pub const STRIP: usize = FRAME_HEIGHT / STRIPS;
+const _: () = assert!(FRAME_HEIGHT.is_multiple_of(STRIPS));
+const _: () = assert!(STRIP == 24, "DECODE_VF and ROWS count strips of 24 rows");
+/// The rows of a frame that some reader looks at, in the strips that `select` passes on.
+pub const ROWS: [Range<usize>; 3] = [0..2 * STRIP, 6 * STRIP..8 * STRIP, 21 * STRIP..FRAME_HEIGHT];
+/// Without it ffmpeg threads by the cores it may use, which costs memory and holds frames
+/// back.
+const ONE_THREAD: [&str; 2] = ["-threads", "1"];
+/// What a pipe holds.
+pub(crate) const PIPE_BYTES: usize = 1 << 16;
+/// How long a replay waits for a frame before it gives ffmpeg more pictures.
+const FRAME_WAIT: Duration = Duration::from_secs(1);
+/// How long without a frame counts as a stalled stream. No frames arrive during an ad break,
+/// so one this long counts as a stall.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Benches a source after this many consecutive failures.
 pub const SOURCE_FAILURES: u32 = 3;
@@ -39,67 +67,132 @@ pub enum Outcome {
     Failed,
 }
 
-/// Reads exactly one RGB24 frame; a short read means the stream ended.
-pub fn read_frame(reader: &mut impl Read) -> io::Result<Frame> {
-    let mut buf = vec![0u8; FRAME_BYTES];
-    reader.read_exact(&mut buf)?;
+/// Reads the `ROWS` of exactly one RGB24 frame into `buf`, which is empty or the last
+/// frame's. The other rows are black. A short read means the stream ended.
+pub fn read_frame(reader: &mut impl Read, mut buf: Vec<u8>) -> io::Result<Frame> {
+    if buf.is_empty() {
+        // Fresh zero pages take no memory until they are written.
+        buf = vec![0; FRAME_BYTES];
+    }
+    for rows in ROWS {
+        reader.read_exact(&mut buf[rows.start * FRAME_WIDTH * 3..rows.end * FRAME_WIDTH * 3])?;
+    }
     Frame::from_rgb(FRAME_WIDTH, FRAME_HEIGHT, buf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
-/// Starts streamlink piped into ffmpeg so ffmpeg needs no network of its own.
-pub fn open_stream(url: &str) -> io::Result<(Vec<Child>, Box<dyn Read + Send>)> {
-    let mut streamlink = Command::new("streamlink")
-        .args([
-            "--stdout",
-            // Since streamlink 7.2.0 `--quiet` suppresses errors too, hiding the
-            // reason a stream failed; warnings go to the inherited stderr.
-            "--loglevel",
-            "warning",
-            "--stream-segment-timeout",
-            "20",
-            url,
-            "720p30,720p,best",
-        ])
+/// Starts ffmpeg decoding the input that the options `input` name to raw frames for
+/// [`read_frame`], as every mode does.
+pub fn spawn_decoder(input: &[&str], stdin: Stdio) -> io::Result<(Child, ChildStdout)> {
+    let mut decoder = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .args(ONE_THREAD)
+        // A new picture size would otherwise start `fps` again, from second 0.
+        .args(["-reinit_filter", "0"])
+        .args(input)
+        .args(["-an", "-vf"])
+        .arg(
+            DECODE_VF
+                .replace("WIDTH", &FRAME_WIDTH.to_string())
+                .replace("HEIGHT", &FRAME_HEIGHT.to_string())
+                .replace("STRIPS", &STRIPS.to_string()),
+        )
+        .args(ONE_THREAD)
+        // By default this queue behind the encoder holds eight strips.
+        .args(["-thread_queue_size", "1"])
+        // Every strip as it comes: a dropped or repeated one would shift all later frames.
+        .args(["-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"])
+        // Without a fixed threshold glibc keeps freed frames in its heaps: about 7 MB.
+        .env("MALLOC_MMAP_THRESHOLD_", "131072")
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()?;
-    let streamlink_stdout = streamlink
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("streamlink stdout unavailable"))?;
-    let decoder = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-            "pipe:0",
-            "-an",
-            "-vf",
-            DECODE_VF,
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdin(Stdio::from(streamlink_stdout))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn();
-    let mut decoder = match decoder {
-        Ok(decoder) => decoder,
-        Err(error) => {
-            // streamlink is already running; without this it stays alive with its pipe open.
-            stop_pipeline(&mut [streamlink]);
-            return Err(error);
-        }
-    };
     let frames = decoder
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("ffmpeg stdout unavailable"))?;
-    Ok((vec![streamlink, decoder], Box::new(frames)))
+    Ok((decoder, frames))
+}
+
+/// Starts ffmpeg decoding what is written to its input.
+fn spawn_piped_decoder() -> io::Result<(Child, ChildStdin, ChildStdout)> {
+    // Before its first frame ffmpeg by default looks at 5 s of pictures, which a thinned
+    // stream takes longer to fill, and it keeps room for 5 MB of them. The video of a stream
+    // that is not thinned has to start within that too, or there are no frames.
+    let input = [
+        "-analyzeduration",
+        "1000000",
+        "-probesize",
+        "1000000",
+        "-i",
+        "pipe:0",
+    ];
+    let (mut decoder, frames) = spawn_decoder(&input, Stdio::piped())?;
+    let input = decoder
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("ffmpeg stdin unavailable"))?;
+    Ok((decoder, input, frames))
+}
+
+/// One connection's ffmpeg, its frames and the task feeding it.
+type Connection = (Child, ChildStdout, JoinHandle<io::Result<()>>);
+
+/// Starts ffmpeg and the task that feeds it, so ffmpeg needs no network of its own.
+pub fn open_stream(runtime: &Handle, url: &str) -> io::Result<Connection> {
+    let (decoder, input, frames) = spawn_piped_decoder()?;
+    let source = url.to_string();
+    let feeder = runtime.spawn(async move { hls::feed(&source, input).await });
+    Ok((decoder, frames, feeder))
+}
+
+/// Starts the decode of a file. A transport stream is thinned like the live one.
+pub fn open_file(path: &str, received: Receiver<()>) -> io::Result<(Child, ChildStdout)> {
+    if path
+        .rsplit_once('.')
+        .is_none_or(|(_, extension)| extension != "ts")
+    {
+        return spawn_decoder(&["-i", path], Stdio::null());
+    }
+    let file = File::open(path)?;
+    let (decoder, input, frames) = spawn_piped_decoder()?;
+    std::thread::spawn(move || {
+        if let Err(error) = feed_file(file, input, &received)
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            tracing::warn!(%error, "reading the file failed");
+        }
+    });
+    Ok((decoder, frames))
+}
+
+/// Writes a file through the thinner to ffmpeg. Above 720p it waits after the pictures of each
+/// frame until that frame is received: ffmpeg would otherwise decode the next ones while it
+/// scales the frame, and it keeps the memory for them.
+fn feed_file(mut file: File, mut decoder: ChildStdin, received: &Receiver<()>) -> io::Result<()> {
+    let mut thinner = Thinner::default();
+    thinner.anchor_large = true;
+    let mut buf = vec![0; PIPE_BYTES];
+    let mut received_count = 0i64;
+    let mut waited = 2i64;
+    loop {
+        match file.read(&mut buf)? {
+            0 => return decoder.write_all(&thinner.finish()),
+            read => decoder.write_all(&thinner.push(&buf[..read]))?,
+        }
+        received_count += received.try_iter().count() as i64;
+        // ffmpeg gives the first frame only when it has looked at a second of pictures, so the
+        // first wait is for the third one. A timed-out wait raises the floor without counting as
+        // received, so a delayed receipt cannot be counted twice.
+        while thinner.frames() > waited.max(received_count) {
+            match received.recv_timeout(FRAME_WAIT) {
+                Ok(()) => received_count += 1,
+                Err(RecvTimeoutError::Timeout) => waited = thinner.frames(),
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
 }
 
 /// Kills and reaps a connection attempt's processes.
@@ -113,7 +206,7 @@ pub fn stop_pipeline(children: &mut [Child]) {
 }
 
 /// Owns subprocesses so all returns (including I/O failures) kill and reap them.
-struct Pipeline(Vec<Child>);
+pub(crate) struct Pipeline(pub(crate) Vec<Child>);
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
@@ -122,24 +215,32 @@ impl Drop for Pipeline {
 }
 
 /// The consumer waits interruptibly; killing the decoder releases a blocked pipe
-/// read before its thread is joined. A zero-capacity channel bounds frame memory.
+/// read before its thread is joined. The consumer sends each frame's buffer back for
+/// the next read, so one frame is in memory at a time.
 fn frame_reader(
     mut frames: Box<dyn Read + Send>,
 ) -> (
-    std::sync::mpsc::Receiver<io::Result<Frame>>,
+    Receiver<io::Result<Frame>>,
+    SyncSender<Vec<u8>>,
     std::thread::JoinHandle<()>,
 ) {
-    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let (tx, rx) = sync_channel(0);
+    let (spent, buffers) = sync_channel(1);
     let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
         loop {
-            let item = read_frame(&mut frames);
+            let item = read_frame(&mut frames, buf);
             let failed = item.is_err();
             if tx.send(item).is_err() || failed {
                 return;
             }
+            match buffers.recv() {
+                Ok(returned) => buf = returned,
+                Err(_) => return,
+            }
         }
     });
-    (rx, reader)
+    (rx, spent, reader)
 }
 
 /// Picks a stream source, benching one that keeps failing.
@@ -213,16 +314,18 @@ pub struct Consumption {
 
 /// Feeds frames to the tracker until the stream ends or fails. A stall, or a
 /// premature EOF while a match is still live, is `Failed`, so the caller benches
-/// that source instead of retrying it forever.
+/// that source instead of retrying it forever. The first frame loads the readers: before it,
+/// they would add to the memory peak of a streamlink that resolves the page.
 pub fn consume(
     cancel: &CancellationFlag,
     tracker: &mut Tracker,
+    load: &dyn Fn(&mut Tracker) -> Result<(), String>,
     riot: &dyn RiotSource,
     frames: Box<dyn Read + Send>,
     second: &mut i64,
     started: Instant,
 ) -> Consumption {
-    let (rx, reader) = frame_reader(frames);
+    let (rx, spent, reader) = frame_reader(frames);
 
     let mut counted = 0u64;
     let mut deadline = Instant::now() + STALL_TIMEOUT;
@@ -242,16 +345,23 @@ pub fn consume(
                 if elapsed > *second {
                     *second = elapsed;
                 }
+                if tracker.recognizer.is_none()
+                    && let Err(error) = load(tracker)
+                {
+                    tracing::error!(%error, "loading the readers failed");
+                    break Outcome::Failed;
+                }
                 tracker.step(*second, &frame);
+                let _ = spent.send(frame.pix);
                 *second += 1;
                 deadline = Instant::now() + STALL_TIMEOUT;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(RecvTimeoutError::Timeout) => {
                 if Instant::now() >= deadline {
                     break Outcome::Failed;
                 }
             }
-            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                 if !cancelled(cancel) && riot.live_now() {
                     break Outcome::Failed;
                 }
@@ -269,30 +379,10 @@ pub fn consume(
 
 /// Feeds a local file through the same decode pipeline as the live stream.
 pub fn replay(cancel: &CancellationFlag, tracker: &mut Tracker, path: &str) -> io::Result<()> {
-    let ffmpeg = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-            path,
-            "-an",
-            "-vf",
-            DECODE_VF,
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let mut pipeline = Pipeline(vec![ffmpeg]);
-    let stdout = pipeline.0[0]
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("ffmpeg stdout unavailable"))?;
-    let (rx, reader) = frame_reader(Box::new(stdout));
+    let (receipts, received) = channel();
+    let (decoder, frames) = open_file(path, received)?;
+    let mut pipeline = Pipeline(vec![decoder]);
+    let (rx, spent, reader) = frame_reader(Box::new(frames));
     tracing::info!(file = path, "replay start");
     let mut second = 0i64;
     loop {
@@ -304,15 +394,17 @@ pub fn replay(cancel: &CancellationFlag, tracker: &mut Tracker, path: &str) -> i
         }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Ok(frame)) => {
+                let _ = receipts.send(());
                 tracker.step(second, &frame);
+                let _ = spent.send(frame.pix);
                 second += 1;
             }
             Ok(Err(error)) => {
                 tracing::info!(frames = second, error = %error, "replay read ended");
                 break;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     drop(rx);
@@ -333,11 +425,15 @@ pub fn replay(cancel: &CancellationFlag, tracker: &mut Tracker, path: &str) -> i
 }
 
 /// Opens the live stream while Riot lists a live match, rotating sources and
-/// reconnecting when the stream ends or stalls. `lifecycle` receives the stream
+/// reconnecting when the stream ends or stalls. A rerun between matches is therefore never
+/// read as live. `load` gives the tracker its readers, which it has only while a stream is
+/// open: they are most of the memory it needs without one. `lifecycle` receives the stream
 /// lifecycle lines; they go only to the events-file ledger.
 pub fn live(
+    runtime: &Handle,
     cancel: &CancellationFlag,
     tracker: &mut Tracker,
+    load: &dyn Fn(&mut Tracker) -> Result<(), String>,
     riot: &dyn RiotSource,
     sources: &[String],
     lifecycle: &mut dyn FnMut(&str, &str, i64),
@@ -349,24 +445,28 @@ pub fn live(
         if cancelled(cancel) {
             return;
         }
+        if tracker.recognizer.take().is_some() {
+            tracker.templates = Templates::default();
+            tracker.tag_reader = None;
+            tracker.scoreboard = None;
+        }
         if !riot.live_now() {
-            if sleep_cancelled_blocking(cancel, IDLE_WAIT) {
-                return;
-            }
+            // A poll that lists a live match unparks this thread, and so does a signal.
+            std::thread::park();
             continue;
         }
         let url = pool.choose(Instant::now());
         if url.is_empty() {
             // Every source is benched; wait for the shortest bench to expire.
             tracing::warn!("all stream sources benched");
-            if sleep_cancelled_blocking(cancel, RECONNECT) {
+            if sleep_cancelled(cancel, RECONNECT) {
                 return;
             }
             continue;
         }
         tracing::info!(stream = %url, second, "connecting");
-        lifecycle("stream_connect", &url, second);
-        let (children, frames) = match open_stream(&url) {
+        lifecycle(kind::STREAM_CONNECT, &url, second);
+        let (decoder, frames, feeder) = match open_stream(runtime, &url) {
             Ok(opened) => opened,
             Err(error) => {
                 tracing::warn!(stream = %url, error = %error, "open stream failed");
@@ -374,29 +474,26 @@ pub fn live(
                 // The attempt still has an outcome: without this line the ledger
                 // shows connects that never end, including the ones that benched
                 // their source.
-                lifecycle("stream_failed", &url, second);
+                lifecycle(kind::STREAM_FAILED, &url, second);
                 continue;
             }
         };
-        let mut pipeline = Pipeline(children);
-        let consumption = consume(cancel, tracker, riot, frames, &mut second, started);
-        // `stop_pipeline` kills both children, and a killed child's status says
-        // nothing about why it died, so read their exits first. `None` means this
-        // child was still running when the failure was noticed.
-        let exits: [Option<std::process::ExitStatus>; 2] = if consumption.outcome == Outcome::Failed
-        {
-            let mut children = pipeline.0.iter_mut();
-            [
-                children
-                    .next()
-                    .and_then(|child| child.try_wait().ok().flatten()),
-                children
-                    .next()
-                    .and_then(|child| child.try_wait().ok().flatten()),
-            ]
-        } else {
-            [None, None]
-        };
+        let mut pipeline = Pipeline(vec![decoder]);
+        let consumption = consume(
+            cancel,
+            tracker,
+            load,
+            riot,
+            Box::new(frames),
+            &mut second,
+            started,
+        );
+        // `stop_pipeline` kills ffmpeg, and a killed child's status says nothing about why it
+        // died, so read its exit first. `None` means it was still running when the failure was
+        // noticed.
+        let ffmpeg_exit = pipeline.0[0].try_wait().ok().flatten();
+        feeder.abort();
+        let fed = runtime.block_on(feeder);
         stop_pipeline(&mut pipeline.0);
         let _ = consumption.reader.join();
         if cancelled(cancel) {
@@ -404,21 +501,21 @@ pub fn live(
         }
         if consumption.outcome == Outcome::Failed {
             let benched = pool.fail(&url, Instant::now());
-            lifecycle("stream_failed", &url, second);
+            lifecycle(kind::STREAM_FAILED, &url, second);
             tracing::warn!(
                 stream = %url,
                 second,
                 benched,
                 frames = consumption.frames,
-                streamlink_exit = ?exits[0],
-                ffmpeg_exit = ?exits[1],
+                feed_error = fed.ok().and_then(Result::err).map(tracing::field::display),
+                ?ffmpeg_exit,
                 "stream failed"
             );
         } else {
             pool.success(&url);
             tracing::warn!(stream = %url, second, "stream ended; reconnecting");
         }
-        if sleep_cancelled_blocking(cancel, RECONNECT) {
+        if sleep_cancelled(cancel, RECONNECT) {
             return;
         }
     }

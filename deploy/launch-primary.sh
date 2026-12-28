@@ -1,5 +1,5 @@
 #!/bin/bash
-# vbt live writer: pinned streamlink -> pinned ffmpeg -> ./vbt, which PUTs scores to the
+# vbt live writer: ./vbt with the pinned streamlink and ffmpeg, which PUTs scores to the
 # backend over BACKEND_SOCKET, authenticating with the token in VIDEO_TOKEN_FILE.
 cd "$(dirname "$0")" || exit 1
 DIR="$(pwd -P)"
@@ -19,13 +19,26 @@ if [ ! -x "$FFMPEG_BIN" ]; then
   echo "launch-primary: missing $FFMPEG_BIN" >&2
   exit 1
 fi
-export PATH="$(dirname "$STREAMLINK_BIN"):$(dirname "$FFMPEG_BIN"):/usr/local/bin:/usr/bin:/bin"
+PATH="$(dirname "$STREAMLINK_BIN"):$(dirname "$FFMPEG_BIN"):/usr/local/bin:/usr/bin:/bin"
+export PATH
 for tool in "$STREAMLINK_BIN" "$FFMPEG_BIN"; do
   if [ "$(command -v "$(basename "$tool")")" != "$tool" ]; then
     echo "launch-primary: $(basename "$tool") resolves to $(command -v "$(basename "$tool")"), want $tool" >&2
     exit 1
   fi
 done
+# Without them vbt stays up but gets no frames.
+for filter in select copy; do
+  if ! ffmpeg -hide_banner -filters | awk -v f="$filter" '$2 == f { found = 1 } END { exit !found }'; then
+    echo "launch-primary: $FFMPEG_BIN lacks the $filter filter; build it again (see deploy/README.md)" >&2
+    exit 1
+  fi
+done
+
+# Freed frame-sized buffers go back to the system instead of staying in the heap, and the
+# model library's own thread pool, which vbt does not use, gets one thread instead of one
+# per core (see deploy/README.md).
+export MALLOC_ARENA_MAX=1 MALLOC_MMAP_THRESHOLD_=131072 RTEN_NUM_THREADS=1
 
 mkdir -p "$DIR/data"
 export BACKEND_SOCKET="${BACKEND_SOCKET:?set BACKEND_SOCKET to the backend Unix socket}"

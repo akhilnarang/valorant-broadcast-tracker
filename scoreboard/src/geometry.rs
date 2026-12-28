@@ -1,4 +1,5 @@
-//! The §2 pixel boxes at 1920x1080 and the pre-inference presence gate.
+//! The table's pixel boxes at 1920x1080 and the pre-inference presence gate. The live decode
+//! only passes on `ROWS` in `vbt/src/stream.rs`, so a box outside those rows reads as black.
 
 use vbt_vision::frame::{Frame, Rect, round_half_even};
 
@@ -12,15 +13,8 @@ pub const fn row_centre(i: usize) -> i64 {
 
 /// Left (false) and right (true) K/D/A cell centres.
 pub const fn cell_centre(right: bool, j: usize) -> f64 {
-    match (right, j) {
-        (false, 0) => 849.5,
-        (false, 1) => 886.5,
-        (false, 2) => 923.5,
-        (true, 0) => 997.0,
-        (true, 1) => 1034.0,
-        (true, 2) => 1071.0,
-        _ => unreachable!(),
-    }
+    const CENTRES: [[f64; 3]; 2] = [[849.5, 886.5, 923.5], [997.0, 1034.0, 1071.0]];
+    CENTRES[right as usize][j]
 }
 
 /// Player name box; ink is left-aligned on the left and right-aligned on the right.
@@ -33,7 +27,8 @@ pub fn name_box(right: bool, i: usize) -> Rect {
     }
 }
 
-/// K/D/A cell box, `cx ± 13 x cy ± 12`; two-digit values stay centred.
+/// K/D/A cell box, `cx ± 13 x cy ± 12`; two-digit values stay centred. Each number is
+/// cropped alone because the model reads `/` as `1` or `3`.
 pub fn cell_box(right: bool, i: usize, j: usize) -> Rect {
     let cy = row_centre(i);
     let cx = cell_centre(right, j);
@@ -117,6 +112,6 @@ fn median(values: &[u8]) -> f64 {
     if sorted.len() % 2 == 1 {
         sorted[mid] as f64
     } else {
-        (sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0
+        f64::midpoint(sorted[mid - 1] as f64, sorted[mid] as f64)
     }
 }

@@ -1,11 +1,21 @@
 //! Reads Valorant broadcast score bars and publishes map scores.
 
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
 pub mod cancel;
 pub mod context;
+pub mod hls;
 pub mod ledger;
 pub mod push;
 pub mod riot;
 pub mod stream;
+mod thin;
 pub mod tracker;
 
 #[cfg(feature = "scoreboard")]

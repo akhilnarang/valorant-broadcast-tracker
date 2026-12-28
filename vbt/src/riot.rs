@@ -1,14 +1,14 @@
 //! The Riot esports API poller: a background task that watches the match Riot lists as live and
 //! holds the details the tracker reads: teams, sides per game, game states and series wins.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::Thread;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::cancel::{CancellationFlag, sleep_cancelled};
-use crate::tracker::{Riot as RiotSource, ScoreMap, Sides, Team};
+use crate::tracker::{Riot as RiotSource, ScoreMap, Sides, Team, game_state};
 
 /// The persisted esports API base.
 pub const API: &str = "https://esports-api.service.valorantesports.com/persisted/val";
@@ -16,6 +16,9 @@ pub const API: &str = "https://esports-api.service.valorantesports.com/persisted
 pub const API_KEY: &str = "0TvQnueqKa5mxJntVWt0w4LpLfEkrV1Ta8rQBb9Z";
 /// The pause between background polls.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a cache can go on serving one of Riot's answers: `max-age=60` and
+/// `stale-while-revalidate=60`.
+pub const CACHE_SECONDS: i64 = 120;
 /// Bounds one API call.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -89,6 +92,8 @@ pub struct RiotState {
     pub live_now: bool,
     pub match_id: String,
     pub event: Option<MatchDetails>,
+    /// The frame thread, parked until a poll lists a live match.
+    pub frames: Option<Thread>,
 }
 
 /// The tracker's `Riot` boundary over the shared state.
@@ -103,7 +108,7 @@ impl LiveRiot {
     }
 
     fn snapshot(&self) -> (String, MatchDetails) {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         (
             state.match_id.clone(),
             state.event.clone().unwrap_or_default(),
@@ -136,14 +141,14 @@ impl RiotSource for LiveRiot {
     fn live_now(&self) -> bool {
         self.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .live_now
     }
 
     fn has_event(&self) -> bool {
         self.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .event
             .is_some()
     }
@@ -151,7 +156,7 @@ impl RiotSource for LiveRiot {
     fn match_id(&self) -> String {
         self.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .match_id
             .clone()
     }
@@ -200,7 +205,7 @@ impl RiotSource for LiveRiot {
     fn map_number(&self, maps_played: i64) -> i64 {
         let (_, game_match) = self.snapshot();
         for game in &game_match.games {
-            if game.state == "inProgress" {
+            if game.state == game_state::IN_PROGRESS {
                 return game.number;
             }
         }
@@ -263,8 +268,13 @@ impl Poller {
             .collect();
 
         let match_id = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.live_now = !matches.is_empty();
+            if state.live_now
+                && let Some(frames) = &state.frames
+            {
+                frames.unpark();
+            }
             let ids: Vec<String> = matches
                 .iter()
                 .map(|event| event.match_id())
@@ -286,20 +296,18 @@ impl Poller {
         }
         let details: EventDetails = self.get("getEventDetails", &[("id", match_id)]).await?;
         let match_details = MatchDetails::from(details.data.event.game_match);
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.event = Some(match_details);
         Ok(())
     }
 
-    /// Polls first, then sleeps `POLL_INTERVAL`; exits on cancellation.
-    pub async fn run(self, cancel: CancellationFlag) {
+    /// Polls first, then sleeps `POLL_INTERVAL`, until the runtime drops the task.
+    pub async fn run(self) {
         loop {
             if let Err(error) = self.poll().await {
                 tracing::warn!(error = %error, "riot poll failed");
             }
-            if sleep_cancelled(&cancel, POLL_INTERVAL).await {
-                return;
-            }
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 

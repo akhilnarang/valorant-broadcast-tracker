@@ -5,14 +5,22 @@
 //! With the `scoreboard` feature on, the `strip` field is the production read: the
 //! CTC lexicon read over the template reader, not the template read alone.
 
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::sync::mpsc::channel;
 
 use clap::Parser;
 use serde_json::json;
 
-use vbt::stream::{DECODE_VF, read_frame};
+use vbt::stream::{open_file, read_frame};
 use vbt_vision::frame::Frame;
 use vbt_vision::recognizer::Recognizer;
 use vbt_vision::templates::Templates;
@@ -35,20 +43,20 @@ struct Args {
 
 fn main() {
     let args = Args::parse();
-    if let Err(message) = run(args) {
+    if let Err(message) = run(&args) {
         eprintln!("vbt-probe: {message}");
         std::process::exit(1);
     }
 }
 
-fn run(args: Args) -> Result<(), String> {
+fn run(args: &Args) -> Result<(), String> {
     let templates = Templates::load_embedded().map_err(|e| e.to_string())?;
     let recognizer = vbt::tracker_recognizer(Recognizer::new().map_err(|e| e.to_string())?, 1);
     let tags = vbt::tag_reader(1);
     let codes: Option<Vec<String>> = args
         .teams
         .as_ref()
-        .map(|teams| teams.split(',').map(|code| code.to_string()).collect());
+        .map(|teams| teams.split(',').map(ToString::to_string).collect());
 
     if let Some(dir) = &args.rgb {
         let mut frames: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
@@ -83,35 +91,17 @@ fn run(args: Args) -> Result<(), String> {
     let Some(video) = &args.video else {
         return Err("--rgb or --video is required".to_string());
     };
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-            &video.display().to_string(),
-            "-an",
-            "-vf",
-            DECODE_VF,
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("ffmpeg: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
+    let (receipts, received) = channel();
+    let (mut decoder, mut frames) =
+        open_file(&video.display().to_string(), received).map_err(|e| format!("ffmpeg: {e}"))?;
     let name = video
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut second = 0i64;
-    while let Ok(frame) = read_frame(&mut stdout) {
+    let mut buf = Vec::new();
+    while let Ok(frame) = read_frame(&mut frames, buf) {
+        let _ = receipts.send(());
         print_line(
             &name,
             second,
@@ -121,9 +111,10 @@ fn run(args: Args) -> Result<(), String> {
             tags.as_deref(),
             codes.as_deref(),
         )?;
+        buf = frame.pix;
         second += 1;
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = decoder.wait().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(format!("ffmpeg exited with {status}"));
     }

@@ -38,11 +38,14 @@ pub struct Frame {
 impl Frame {
     /// Wraps raw RGB24 bytes after checking their length.
     pub fn from_rgb(w: usize, h: usize, pix: Vec<u8>) -> Result<Frame, Error> {
-        if pix.len() < w * h * 3 {
+        let need = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::Frame(format!("rgb dimensions {w}x{h} overflow")))?;
+        if pix.len() < need {
             return Err(Error::Frame(format!(
-                "rgb buffer is {} bytes, need {} for {w}x{h}",
+                "rgb buffer is {} bytes, need {need} for {w}x{h}",
                 pix.len(),
-                w * h * 3
             )));
         }
         Ok(Frame { w, h, pix })
@@ -115,11 +118,11 @@ impl Frame {
             .collect()
     }
 
-    /// The frame's luma as a 0/255 mask of the pixels brighter than `threshold`.
+    /// The frame's luma as a mask with ones for the pixels brighter than `threshold`.
     pub fn bright_mask(&self, threshold: i64) -> Vec<u8> {
         let gray = self.gray();
         gray.iter()
-            .map(|v| if *v as i64 > threshold { 255 } else { 0 })
+            .map(|v| u8::from(*v as i64 > threshold))
             .collect()
     }
 }
@@ -201,6 +204,6 @@ mod tests {
         frame.pix[6] = 151;
         frame.pix[7] = 151;
         frame.pix[8] = 151;
-        assert_eq!(frame.bright_mask(150), vec![0, 255, 255]);
+        assert_eq!(frame.bright_mask(150), vec![0, 1, 1]);
     }
 }

@@ -12,7 +12,9 @@ use vbt_scoreboard::schema::Context;
 use vbt_vision::frame::Frame;
 use vbt_vision::recognizer::{PauseRead, Recognizer};
 
-use crate::tracker::{ScoreboardObservation, ScoreboardPlayer, ScoreboardReader, ScoreboardTeam};
+use crate::tracker::{
+    BROADCAST_TABLE, ScoreboardObservation, ScoreboardPlayer, ScoreboardReader, ScoreboardTeam,
+};
 
 /// The recognizer the tracker runs with the model available: the template recognizer,
 /// with the strip name read answered by the CTC lexicon reader instead of by the
@@ -23,8 +25,8 @@ pub struct StripRecognizer {
 }
 
 /// Chooses the tracker's strip name reader: the CTC lexicon reader when its model
-/// session loads, else the template recognizer alone. Kept separate from the session
-/// call so the fallback is testable without failing ONNX Runtime in-process.
+/// loads, else the template recognizer alone. Kept separate from the load so the fallback
+/// is testable without failing it in-process.
 fn select_strip(
     vision: Recognizer,
     strip: Result<vbt_scoreboard::strip::Reader, String>,
@@ -42,7 +44,7 @@ fn select_strip(
 }
 
 /// The strip reader the tracker runs: the CTC lexicon reader with the per-map templates
-/// as its fallback. A model or ORT failure logs a warning and falls back to the template
+/// as its fallback. A model failure logs a warning and falls back to the template
 /// reader alone (with its `0.75` anchor floor, as the no-`scoreboard` build uses) rather
 /// than exiting: a library problem on the broadcast host must degrade the strip read,
 /// not take the tracker down.
@@ -68,7 +70,7 @@ impl crate::tracker::Recognizer for StripRecognizer {
     }
 }
 
-/// The team tag OCR. A model or ORT failure logs a warning and leaves the tags to the
+/// The team tag OCR. A model failure logs a warning and leaves the tags to the
 /// crops already learned, as the strip falls back to its templates.
 pub fn tag_reader(threads: usize) -> Option<Box<dyn crate::tracker::TagReader + Send>> {
     match vbt_scoreboard::tags::Reader::new(threads) {
@@ -114,7 +116,7 @@ impl ScoreboardReader for InProcess {
             Ok(Some(table)) => Ok(Some(ScoreboardObservation {
                 round_displayed: table.round,
                 // No detector yet: the native reader only ever reports the broadcast table.
-                layout: "broadcast_table".to_string(),
+                layout: BROADCAST_TABLE.to_string(),
                 teams: table
                     .teams
                     .into_iter()
@@ -145,14 +147,14 @@ mod tests {
 
     include!("../../testdata/fixture.rs");
 
-    /// A model or ORT session failure must select the template reader - the reader the
+    /// A model load failure must select the template reader - the reader the
     /// no-`scoreboard` build uses - instead of exiting. Under the simulated error the
     /// model is never available, and the templates still name `haven-0-0.jpg` Haven
     /// (the Haven template scores 0.99), so a named read proves the fallback is live.
     #[test]
-    fn session_failure_falls_back_to_the_template_reader() {
+    fn model_failure_falls_back_to_the_template_reader() {
         let vision = Recognizer::new().expect("recognizer");
-        let recognizer = select_strip(vision, Err("simulated session failure".into()));
+        let recognizer = select_strip(vision, Err("simulated model failure".into()));
         let bytes = std::fs::read(fixture("testdata/frames/haven-0-0.jpg")).expect("fixture");
         let image = image::load_from_memory(&bytes).expect("decode");
         let strip: Frame = Frame::from_rgb_image_owned(image.to_rgb8()).crop_raw(MAP_STRIP);

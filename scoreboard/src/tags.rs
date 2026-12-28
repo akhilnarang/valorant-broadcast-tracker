@@ -4,20 +4,20 @@
 //! It needs no per-team asset, so it reads teams the learned crops in
 //! `vbt_vision::learned` have not seen yet, and teaches them.
 //!
+//! The live decode only passes on `ROWS` in `vbt/src/stream.rs`, so a tag line outside those
+//! rows reads as black.
+//!
 //! Measured over labelled gameplay frames of 23 teams at 720p: no side was accepted as the
 //! wrong team. Per-side read rates with the raw crop alone, then with the stretched
 //! variants of [`STRETCHES`]: TL 7/240 to 181/240, T1 1/247 to 240/248, KC 87/98 to 94/98
 //! and TYL 21/125 to 125/125.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use image::imageops::FilterType;
-use ort::session::Session;
 
 use vbt_vision::frame::{Frame, Rect};
 
 use crate::ctc;
+use crate::model::Model;
 use crate::tensor::{Batch, Crop, timesteps};
 use crate::{Error, dlog};
 
@@ -39,7 +39,7 @@ pub const TAG_PER_CHAR: f64 = -1.5;
 ///
 /// The HUD's condensed font makes the model drop a narrow `T`, so TL decodes as `L` and
 /// T1 as `1`. Widening the gray crop separates the glyphs. Each stretched variant costs
-/// another model run: a two-tag read took 13.4 ms raw, 19.4 ms at 1.3 and 26.7 ms at 1.8.
+/// another model run: a two-tag read takes about 6 ms raw and 30 ms with both stretches.
 pub const STRETCHES: [f64; 3] = [1.0, 1.3, 1.8];
 /// Edge pixels added on each side of a stretched crop, so the stretched glyphs at the
 /// window's edges are not cut off at the tensor border.
@@ -58,11 +58,9 @@ pub struct TagRead {
     pub margin: f64,
 }
 
-/// The tag reader: one recognition session.
+/// The tag reader over the recognition model.
 pub struct Reader {
-    session: Mutex<Session>,
-    classes: Vec<char>,
-    index: HashMap<char, usize>,
+    model: Model,
 }
 
 /// The letters of `text` as the free decode is compared: alphanumerics only, upper-cased,
@@ -84,12 +82,8 @@ fn letters(text: &str) -> String {
 impl Reader {
     /// Loads the embedded model with `threads` intra-op threads.
     pub fn new(threads: usize) -> Result<Reader, Error> {
-        let mut session = crate::model::session(threads)?;
-        let (classes, index) = crate::model::classes(&mut session)?;
         Ok(Reader {
-            session: Mutex::new(session),
-            classes,
-            index,
+            model: Model::shared(threads)?,
         })
     }
 
@@ -122,13 +116,15 @@ impl Reader {
         reads
     }
 
-    /// Scores both codes and the free decode on one line's softmax.
+    /// Scores both codes and the free decode on one line's softmax. The spelling must match
+    /// exactly: with the strip's 5-nat tolerance GEN was accepted on SEN, T1 on TL and VT on
+    /// VIT.
     fn side(&self, probs: &[f32], t: usize, a: &str, b: &str) -> TagRead {
-        let c = self.classes.len();
+        let c = self.model.classes().len();
         let score = |word: &str| {
             [word.to_string(), word.to_lowercase()]
                 .iter()
-                .filter_map(|variant| ctc::extension(variant, &self.index))
+                .filter_map(|variant| ctc::extension(variant, self.model.index()))
                 .map(|ext| ctc::score(probs, c, t, &ext))
                 .fold(f64::NEG_INFINITY, f64::max)
         };
@@ -147,7 +143,7 @@ impl Reader {
                 .max_by(|x, y| x.1.total_cmp(y.1))
                 .map_or(0, |(index, _)| index);
             if class != 0 && class != previous {
-                free.push(self.classes[class]);
+                free.push(self.model.classes()[class]);
             }
             previous = class;
         }
@@ -178,11 +174,7 @@ impl Reader {
             .map(|rect| Crop::prepare(&stretched(&frame.crop(rect), stretch)))
             .collect::<Result<Vec<_>, _>>()?;
         let batch = Batch::new(&crops, Batch::width_for(&crops, 0));
-        let mut session = self
-            .session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (probs, t, c) = crate::model::run(&mut session, batch.n, batch.w, &batch.data)?;
+        let (probs, t, c) = self.model.run(batch.n, batch.w, &batch.data)?;
         Ok(crops
             .iter()
             .enumerate()

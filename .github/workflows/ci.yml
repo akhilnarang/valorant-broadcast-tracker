@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The branch itself, not GitHub's merge commit, and its history, for the commit rules.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The image has the rest of what check.sh needs: git, python3, curl, zstd, a C compiler
+      # and rustup.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.11.32
+          enable-cache: false
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # files.akhilnarang.dev answers GitHub's runners with 403, so they take the same files from
+      # a release. The build and the script check their sha256.
+      - run: |
+          gh release download assets-v1 --dir "$RUNNER_TEMP" --pattern '*.onnx' --pattern '*.zst'
+          scripts/fetch-testdata.sh "$RUNNER_TEMP/vbt-testdata-v1.tar.zst"
+          echo "VBT_SCOREBOARD_MODEL=$RUNNER_TEMP/PP-OCRv6_rec_pruned.onnx" >> "$GITHUB_ENV"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - run: scripts/check.sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

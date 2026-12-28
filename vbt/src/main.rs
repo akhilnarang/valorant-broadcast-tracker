@@ -1,9 +1,18 @@
 //! The `vbt` binary: CLI, wiring and signals. One process runs the stream decode,
 //! the tracker state machine, Riot polling, the backend context and publishing.
 
+#![forbid(unsafe_code)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
+
+use std::io::IsTerminal as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Parser;
 
@@ -39,7 +48,8 @@ struct Args {
     /// Append every event, including rejects, as JSON lines.
     #[arg(long = "events-file")]
     events_file: Option<String>,
-    /// Replay only: series map names, comma-separated, standing in for the veto.
+    /// Replay only: series map names, comma-separated, standing in for the veto. Without
+    /// it, a replay's first map is game 1.
     #[arg(long = "map-order")]
     map_order: Option<String>,
     /// Log at debug level.
@@ -106,6 +116,8 @@ fn main() -> std::process::ExitCode {
         .with_target("vbt", level);
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // Colour codes are nearly half of what the log file would hold.
+        .with_ansi(std::io::stderr().is_terminal())
         // The fmt builder's default (INFO) gates events before `Targets` is
         // consulted, so the requested level must be set here too.
         .with_max_level(level)
@@ -139,18 +151,6 @@ fn run(args: Args) -> Result<(), Exit> {
             "--map-order is replay-only; a live run takes map names from the video context",
         ));
     }
-
-    // Embedded by default, so a deployed binary needs no glyph directory.
-    let templates = match &args.glyphs {
-        Some(dir) => Templates::load_dir(Path::new(dir))
-            .map_err(|e| Exit::failed(format!("load glyph templates from {dir}: {e}")))?,
-        None => Templates::load_embedded()
-            .map_err(|e| Exit::failed(format!("load embedded glyph templates: {e}")))?,
-    };
-    let recognizer = vbt::tracker_recognizer(
-        Recognizer::new().map_err(|e| Exit::failed(format!("load recognizer: {e}")))?,
-        args.scoreboard_threads,
-    );
 
     let ledger = match &args.events_file {
         Some(path) => {
@@ -187,13 +187,7 @@ fn run(args: Args) -> Result<(), Exit> {
     };
 
     let riot_state = Arc::new(Mutex::new(RiotState::default()));
-    if !replay {
-        let base = args.riot_base.as_deref().unwrap_or(vbt::riot::API);
-        let poller = Poller::with_base_url(base, riot_state.clone())
-            .map_err(|e| Exit::failed(e.to_string()))?;
-        runtime.spawn(poller.run(cancel.clone()));
-    }
-    let live_riot = LiveRiot::from_state(riot_state);
+    let live_riot = LiveRiot::from_state(riot_state.clone());
 
     // A replay has no backend to ask for the veto, so an explicit map order stands
     // in for it and exercises the veto naming path offline. Live runs instead use
@@ -201,27 +195,23 @@ fn run(args: Args) -> Result<(), Exit> {
     let mut context_source: Option<Arc<ContextSource>> = None;
     let map_order: Option<Box<dyn MapOrder + Send>> = if replay {
         args.map_order.as_ref().map(|order| {
-            let names = order.split(',').map(|name| name.to_string()).collect();
+            let names = order.split(',').map(ToString::to_string).collect();
             Box::new(StaticMapOrder::new(names)) as Box<dyn MapOrder + Send>
         })
     } else if config.context_enabled() {
-        let source = Arc::new(ContextSource::new(pusher.clone()));
+        let source = Arc::new(ContextSource::new(pusher));
         context_source = Some(source.clone());
         Some(Box::new(source) as Box<dyn MapOrder + Send>)
     } else {
         None
     };
     if let Some(source) = &context_source {
-        runtime.spawn(watch_context(
-            cancel.clone(),
-            source.clone(),
-            live_riot.clone(),
-        ));
+        runtime.spawn(watch_context(source.clone(), live_riot.clone()));
     }
 
     let mut tracker = Tracker::new(
-        templates,
-        Some(recognizer),
+        Templates::default(),
+        None,
         Box::new(live_riot.clone()),
         publisher,
         map_order,
@@ -234,19 +224,21 @@ fn run(args: Args) -> Result<(), Exit> {
             Some(Crops::open(Some(Path::new(&args.tag_crops))).map_err(|e| {
                 Exit::failed(format!("load tag crops from {}: {e}", args.tag_crops))
             })?);
-        tracker.tag_reader = vbt::tag_reader(args.scoreboard_threads);
     } else {
         tracing::warn!("built without the scoreboard feature: no team tags, no mid-map joins");
     }
     if let Some(teams) = &args.teams {
-        tracker.expected_teams = teams.split(',').map(|code| code.to_string()).collect();
+        tracker.expected_teams = teams.split(',').map(ToString::to_string).collect();
     }
 
+    // A live run loads its readers with each stream, but a bad directory or context ends it here.
+    let load_now = replay || args.glyphs.is_some();
     #[cfg(feature = "scoreboard")]
     if let Some(context) = &args.scoreboard_context {
-        let adapter = vbt::scoreboard::InProcess::new(Path::new(context), args.scoreboard_threads)
-            .map_err(Exit::failed)?;
-        tracker.scoreboard = Some(Box::new(adapter));
+        if !load_now {
+            vbt::scoreboard::InProcess::new(Path::new(context), args.scoreboard_threads)
+                .map_err(Exit::failed)?;
+        }
         tracing::info!(
             context = %context,
             threads = args.scoreboard_threads,
@@ -285,8 +277,83 @@ fn run(args: Args) -> Result<(), Exit> {
         }
     }));
 
-    // SIGINT/SIGTERM set the shared flag; every loop notices it within a slice.
-    let signal_cancel = cancel.clone();
+    let sources: Vec<String> = if args.source.is_empty() {
+        stream::DEFAULT_SOURCES
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    } else {
+        args.source.clone()
+    };
+    let load = move |tracker: &mut Tracker| {
+        // Embedded by default, so a deployed binary needs no glyph directory.
+        tracker.templates = match &args.glyphs {
+            Some(dir) => Templates::load_dir(Path::new(dir))
+                .map_err(|e| format!("load glyph templates from {dir}: {e}"))?,
+            None => Templates::load_embedded()
+                .map_err(|e| format!("load embedded glyph templates: {e}"))?,
+        };
+        tracker.recognizer = Some(vbt::tracker_recognizer(
+            Recognizer::new().map_err(|e| format!("load recognizer: {e}"))?,
+            args.scoreboard_threads,
+        ));
+        tracker.tag_reader = vbt::tag_reader(args.scoreboard_threads);
+        #[cfg(feature = "scoreboard")]
+        if let Some(context) = &args.scoreboard_context {
+            tracker.scoreboard = Some(Box::new(vbt::scoreboard::InProcess::new(
+                Path::new(context),
+                args.scoreboard_threads,
+            )?));
+        }
+        Ok(())
+    };
+    if load_now {
+        load(&mut tracker).map_err(Exit::failed)?;
+    }
+    let file = args.file;
+    let frame_cancel = cancel.clone();
+    let frame_runtime = runtime.handle().clone();
+    let handle = std::thread::Builder::new()
+        .name("frames".to_string())
+        .spawn(move || -> Result<(), String> {
+            if let Some(path) = file {
+                stream::replay(&frame_cancel, &mut tracker, &path)
+                    .map_err(|e| format!("replay failed: {e}"))
+            } else {
+                let mut lifecycle = move |kind: &str, url: &str, second: i64| {
+                    if let Some(sink) = &event_sink
+                        && let Ok(mut sink) = sink.lock()
+                    {
+                        sink.lifecycle(kind, url, second);
+                    }
+                };
+                stream::live(
+                    &frame_runtime,
+                    &frame_cancel,
+                    &mut tracker,
+                    &load,
+                    &live_riot,
+                    &sources,
+                    &mut lifecycle,
+                );
+                Ok(())
+            }
+        })
+        .map_err(|e| Exit::failed(format!("spawn frame thread: {e}")))?;
+
+    let frames = handle.thread().clone();
+    if !replay {
+        riot_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frames = Some(frames.clone());
+        let base = args.riot_base.as_deref().unwrap_or(vbt::riot::API);
+        let poller =
+            Poller::with_base_url(base, riot_state).map_err(|e| Exit::failed(e.to_string()))?;
+        runtime.spawn(poller.run());
+    }
+
+    // SIGINT/SIGTERM set the shared flag and wake the frame thread from its waits.
     runtime.spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
         let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
@@ -299,51 +366,14 @@ fn run(args: Args) -> Result<(), Exit> {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
-        signal_cancel.store(true, Ordering::SeqCst);
+        cancel.store(true, Ordering::SeqCst);
+        frames.unpark();
     });
-
-    let sources: Vec<String> = if args.source.is_empty() {
-        stream::DEFAULT_SOURCES
-            .iter()
-            .map(|url| url.to_string())
-            .collect()
-    } else {
-        args.source.clone()
-    };
-    let file = args.file.clone();
-    let lifecycle_sink = event_sink.clone();
-    let frame_cancel = cancel.clone();
-    let handle = std::thread::Builder::new()
-        .name("frames".to_string())
-        .spawn(move || -> Result<(), String> {
-            if let Some(path) = file {
-                stream::replay(&frame_cancel, &mut tracker, &path)
-                    .map_err(|e| format!("replay failed: {e}"))
-            } else {
-                let mut lifecycle = move |kind: &str, url: &str, second: i64| {
-                    if let Some(sink) = &lifecycle_sink
-                        && let Ok(mut sink) = sink.lock()
-                    {
-                        sink.lifecycle(kind, url, second);
-                    }
-                };
-                stream::live(
-                    &frame_cancel,
-                    &mut tracker,
-                    &live_riot,
-                    &sources,
-                    &mut lifecycle,
-                );
-                Ok(())
-            }
-        })
-        .map_err(|e| Exit::failed(format!("spawn frame thread: {e}")))?;
 
     match handle.join() {
         Ok(Ok(())) => {}
         Ok(Err(message)) => return Err(Exit::failed(message)),
         Err(_) => return Err(Exit::failed("frame thread panicked")),
     }
-    cancel.store(true, Ordering::SeqCst);
     Ok(())
 }
