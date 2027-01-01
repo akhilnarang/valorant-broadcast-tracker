@@ -1,6 +1,10 @@
 //! Tracker state machine tests. They are the executable spec of the state machine.
 
 mod common;
+#[path = "tracker/lifecycle.rs"]
+mod lifecycle;
+#[path = "tracker/scores.rs"]
+mod scores;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,8 +12,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::*;
+use scores::s;
 use vbt::tracker::{
     Contender, MapRun, Pause, Score, ScoreMap, Sides, Status, TAG_REFUSALS, TagReader, Team,
+    UNKNOWN_MATCH,
 };
 use vbt_vision::frame::Frame;
 use vbt_vision::learned::{Crops, KEEP};
@@ -2227,13 +2233,16 @@ fn test_match_point_contender_at_the_next_maps_opening_starts_the_next_map() {
 }
 
 // A false match-point score (12-2 from a bad read, really 2-2) or late score (11-5,
-// really 4-4) is not a map boundary: a steady series that opened mid-map corrects the
-// run instead of ending it.
+// really 4-4) is not a map boundary: a steady series that opened mid-map under the map's
+// own strip corrects the run instead of ending it. The strip is the map's own when it reads
+// as it did at the start, also on the last map of an order that names it differently: there
+// the 12-2 ended the map as a guess for LOUD instead of being corrected.
 #[test]
 fn test_match_point_contender_from_mid_map_corrects_a_false_high_score() {
-    for (score, real) in [
-        (Score { left: 12, right: 2 }, Score { left: 2, right: 2 }),
-        (Score { left: 11, right: 5 }, Score { left: 4, right: 4 }),
+    for (score, real, number, name, strip) in [
+        (s(12, 2), s(2, 2), 1, "Summit", "Summit"),
+        (s(11, 5), s(4, 4), 1, "Summit", "Summit"),
+        (s(12, 2), s(2, 2), 3, "Ascent", "Haven"),
     ] {
         let (mut tracker, _) = test_tracker();
         tracker.map_order = Some(Box::new(FakeMapOrder::new(&[(
@@ -2243,9 +2252,10 @@ fn test_match_point_contender_from_mid_map_corrects_a_false_high_score() {
         let index = set_active(
             &mut tracker,
             MapRun {
-                name: "Summit".into(),
+                name: name.into(),
                 match_id: "match".into(),
-                map_number: 1,
+                map_number: number,
+                strip_at_start: strip.into(),
                 left_code: "LOUD".into(),
                 right_code: "EDG".into(),
                 score,
@@ -2256,6 +2266,7 @@ fn test_match_point_contender_from_mid_map_corrects_a_false_high_score() {
             },
         );
         let events = capture(&mut tracker);
+        (tracker.last_strip, tracker.last_strip_second) = (strip.into(), 15);
         for second in (10..=136).step_by(6) {
             tracker.record_score(index, real, second, false);
         }
@@ -2729,13 +2740,16 @@ fn test_strip_only_starts_game_one_for_new_match() {
         map_number: 1,
         left_code: "LOUD".into(),
         right_code: "EDG".into(),
+        strip_at_start: "Lotus".into(),
         ended: true,
         ..Default::default()
     };
     set_active(&mut tracker, previous);
     tracker.last_match_id = "match".into();
     riot.get().match_id = "next-match".into();
-    tracker.recognizer = Some(Box::new(StubRecognizer::new("Ascent")));
+    let recognizer = FixedPairRecognizer::default();
+    recognizer.get().map = "Ascent".into();
+    tracker.recognizer = Some(Box::new(recognizer.clone()));
     let frame = zero_zero_frame();
     tracker.step(5, &frame);
     assert_eq!(
@@ -2748,6 +2762,30 @@ fn test_strip_only_starts_game_one_for_new_match() {
     let run = tracker.active_run().unwrap();
     assert_eq!(run.match_id, "next-match");
     assert_eq!(run.map_number, 1);
+
+    // Riot's list can name the match before once more. The 0-0 on screen then began that match's
+    // game 1 a second time, and all rounds after the list was right again went to it.
+    riot.get().game = 1;
+    riot.get().states.insert(1, "inProgress".into());
+    let events = capture(&mut tracker);
+    for (live, seconds, pair) in [
+        ("match", [15, 20], s(0, 0)),
+        ("next-match", [25, 30], s(1, 0)),
+    ] {
+        riot.get().match_id = live.into();
+        recognizer.get().pair = pair;
+        for second in seconds {
+            tracker.step(second, &frame);
+        }
+    }
+    let events = events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.kind.as_str(), e.match_id.as_str(), e.map_number))
+            .collect::<Vec<_>>(),
+        [("map_start", "match", 2), ("round", "next-match", 1)]
+    );
 }
 
 #[test]
@@ -3066,6 +3104,46 @@ fn test_backwards_riot_game_cannot_reopen_an_earlier_map() {
         (1, 2, false, (12, 9)),
         "map 1's recap closed, resynced or replaced Lotus"
     );
+
+    // Without the map order, the names of the maps tracked before tell a recap. Two reads of map
+    // 1's 0-0 closed the match-point map 2 as a guess and started map 3 as Ascent. Without a match
+    // id from Riot, as in a file replay, the maps of every match share one id, and a later match
+    // can play Ascent again. After a Lotus that had ended, its 0-0 started no map.
+    for (id, lotus, starts) in [("match", s(12, 9), 0), (UNKNOWN_MATCH, s(13, 9), 1)] {
+        let (mut tracker, riot) = test_tracker();
+        if id == UNKNOWN_MATCH {
+            riot.get().match_id.clear();
+        }
+        tracker.recognizer = Some(Box::new(StubRecognizer::new("Ascent")));
+        for (number, name, score) in [(1, "Ascent", s(13, 5)), (2, "Lotus", lotus)] {
+            let run = MapRun {
+                name: name.into(),
+                match_id: id.into(),
+                map_number: number,
+                left_code: "LOUD".into(),
+                right_code: "EDG".into(),
+                score,
+                ended: score.won(),
+                strip_at_start: name.into(),
+                ..Default::default()
+            };
+            set_active(&mut tracker, run);
+        }
+        let events = capture(&mut tracker);
+        for second in [5, 10] {
+            tracker.step(second, &frame);
+        }
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind != "reject")
+                .map(|event| (event.kind.as_str(), event.map_number))
+                .collect::<Vec<_>>(),
+            [("map_start", 3)][..starts],
+            "{id}: {events:?}"
+        );
+    }
 }
 
 // A cut can hide two rounds, not just the map-ending one: a run at 11-11 whose map
@@ -3104,7 +3182,8 @@ fn test_late_cut_closes_the_map_without_a_winner_and_starts_the_next_veto_map() 
             true,
             true,
         ),
-        // Riot credits the leader on 12, so the hidden round is known and filled in.
+        // Riot credits the leader on 12, but the 60 s since the last read can hide two rounds,
+        // so the score stays the last one read.
         (
             Score {
                 left: 12,
@@ -3156,11 +3235,12 @@ fn test_late_cut_closes_the_map_without_a_winner_and_starts_the_next_veto_map() 
                 right_code: "MIBR".into(),
                 score,
                 strip_at_start: "Ascent".into(),
+                last_known_second: Some(0),
                 ..Default::default()
             },
         );
         let events = capture(&mut tracker);
-        for second in [5, 10] {
+        for second in [60, 65] {
             tracker.step(second, &zero_zero_frame());
         }
 
@@ -3180,7 +3260,6 @@ fn test_late_cut_closes_the_map_without_a_winner_and_starts_the_next_veto_map() 
             ("Lotus", 2, "MIBR")
         );
         assert_eq!(ends.len(), 1, "{events:?}");
-        let exact = score.left == 12;
         assert_eq!(
             (
                 ends[0].map_number,
@@ -3188,19 +3267,19 @@ fn test_late_cut_closes_the_map_without_a_winner_and_starts_the_next_veto_map() 
                 ends[0].source.as_str(),
                 ends[0].exact
             ),
-            (1, if credited { "G2" } else { "" }, "next_map", Some(exact))
+            (1, if credited { "G2" } else { "" }, "next_map", Some(false))
         );
         assert_eq!(
             ends[0].score,
             Some(ScoreMap::from([
-                ("G2".to_string(), score.left + i32::from(exact)),
+                ("G2".to_string(), score.left),
                 ("MIBR".to_string(), score.right)
             ]))
         );
         assert!(!events.iter().any(|event| event.kind == "resync"));
         if credited {
             drop(events);
-            tracker.step(15, &zero_zero_frame());
+            tracker.step(70, &zero_zero_frame());
             assert_eq!(
                 tracker.series_wins["match"].get("G2"),
                 Some(&1),

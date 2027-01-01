@@ -28,9 +28,11 @@ pub const RECOGNIZER_EVERY_SECOND: i64 = 5;
 pub const TAG_REFUSALS: i64 = 15;
 /// Fastest spacing between two score changes: 30 s buy + 7 s end phase + ~8 s of play.
 pub const MIN_ROUND_SECONDS: i64 = 45;
-/// A rejected series must stand this long, uncontested, before it can replace the run's score.
+/// A rejected series must stand this long, uncontested and outside pauses, before it can
+/// replace the run's score.
 pub const CONTENDER_MIN_SECONDS: i64 = 60;
-/// Without advancing, a rejected series must stand this long before it replaces the run's score.
+/// Without advancing, a rejected series must stand this long outside pauses before it replaces
+/// the run's score.
 pub const CONTENDER_STABLE_SECONDS: i64 = 120;
 /// Confirmed reads a series needs before it can replace the run's score.
 pub const CONTENDER_MIN_READS: i64 = 8;
@@ -520,7 +522,7 @@ pub struct Tracker {
     pub veto_candidate_num: i64,
     pub veto_candidate_n: i64,
     pub veto_candidate_name: String,
-    /// The last name a 0-0 map check read from the strip, and the second it was read.
+    /// The last name read from the strip at 0-0 or under a contender, and the second it was read.
     pub last_strip: String,
     pub last_strip_second: i64,
     pub last_match_id: String,
@@ -701,14 +703,25 @@ impl Tracker {
             } else {
                 self.pause_seen = 0;
             }
+            // A match that comes back goes on with the map it was playing.
+            self.active = self
+                .maps
+                .iter()
+                .rposition(|r| r.match_id == match_id && !r.ended)
+                .or(self.active);
         }
         self.last_match_id = match_id.clone();
         let (scene, read) = self.process_frame(second, frame);
         self.observe_scoreboard(second, frame, scene);
         self.correct_sides(second);
         self.settle_baseline(second);
-        // A pause explains a missing HUD, so the hidden-end rule stays out of the way.
-        if self.pause.is_none() {
+        // A pause explains a missing HUD, so the hidden-end rule stays out of the way until Riot
+        // completes the game: then the pause is over, and no HUD came back to end it.
+        if self.pause.is_none()
+            || self.active_run().is_some_and(|run| {
+                self.riot.game_state(run.map_number).as_deref() == Some(game_state::COMPLETED)
+            })
+        {
             self.check_pending_end(second, scene, scene::score_visible(frame), read);
         }
         // Nothing is published without a live Riot match, and only while the active run
@@ -752,8 +765,10 @@ impl Tracker {
             have_pair = read.1;
         }
         self.observe_frame(second, frame, frame_scene, pair, have_pair);
+        // Crowd shots can light up the timer box alone. They hide the plates like any other cut.
+        let plate_on_screen = have_pair || (score_on_screen && scene::score_visible(frame));
         // A plate that is visible but unreadable marks how partial occlusions present.
-        self.prev_plate_withheld = score_on_screen && !have_pair;
+        self.prev_plate_withheld = plate_on_screen && !have_pair;
 
         if frame_scene == scene::Scene::Gameplay
             && have_pair
@@ -791,17 +806,22 @@ impl Tracker {
                 // A changed strip once the run has ended or reached match point is
                 // the next game whatever Riot says, and a start never goes back to a
                 // game this match has already tracked.
-                let run = self
-                    .active
-                    .map(|i| &self.maps[i])
-                    .filter(|r| r.match_id == match_id);
-                // A strip naming the run's own or an earlier veto game (a replay or recap
-                // of a past map) is never evidence of the next one.
+                let run = self.maps.iter().rfind(|r| r.match_id == match_id);
+                // A strip naming the run's own or an earlier game (a replay or recap of a
+                // past map) is never evidence of the next one. Where the veto does not list
+                // the name, the maps tracked so far tell the earlier ones. Without a match id
+                // they can be another match's, which can play the same map.
                 let strip_changed = run.is_some_and(|r| {
                     !r.strip_at_start.is_empty()
                         && !observed.is_empty()
                         && !observed.eq_ignore_ascii_case(&r.strip_at_start)
-                        && (veto_number == 0 || veto_number > r.map_number)
+                        && (veto_number > r.map_number
+                            || veto_number == 0
+                                && !self.maps.iter().any(|m| {
+                                    match_id != UNKNOWN_MATCH
+                                        && m.match_id == match_id
+                                        && m.name.eq_ignore_ascii_case(&observed)
+                                }))
                 });
                 // A run within two rounds of a win can have ended behind a cut that hid
                 // its last rounds. Its boundary then also needs the strip to name a later
@@ -819,8 +839,8 @@ impl Tracker {
                     number = r.map_number + 1;
                 }
                 // The strip's place in the veto numbers the game without Riot, so it
-                // overrides a lagging number once nothing tracked is still running.
-                if veto_number > number && run.is_none_or(|r| r.ended || boundary) {
+                // overrides a lagging number, but not the number of a game still running.
+                if veto_number > number && run.is_none_or(|r| r.ended || number > r.map_number) {
                     number = veto_number;
                 }
                 // A changed strip or Riot's explicit in-progress game can corroborate
@@ -863,6 +883,14 @@ impl Tracker {
             // A scheduled observation that is not a 0-0 gameplay read contradicts a
             // pending map-start confirmation.
             self.reset_map_candidate();
+            // The strip tells the next map's rounds from a correction of this map's score.
+            if have_pair && self.active_run().is_some_and(|r| r.contender.is_some()) {
+                let observed = self.read_map_strip(frame);
+                if !observed.is_empty() {
+                    self.last_strip = observed;
+                    self.last_strip_second = second;
+                }
+            }
             tracing::debug!(
                 second,
                 scene = %frame_scene,
@@ -968,7 +996,7 @@ impl Tracker {
         // Any plate on screen with no change pending restarts the sync's allowance, so
         // a steady visible misread can never pass as a sync. Recovering from one is the
         // contender's job, on the `last_known_second` clock instead.
-        if score_on_screen && self.maps[idx].candidate.is_none() {
+        if plate_on_screen && self.maps[idx].candidate.is_none() {
             self.mark_hud(idx, second);
         }
         (frame_scene, read)
@@ -1076,6 +1104,8 @@ impl Tracker {
             self.unpause_seen += 1;
             if self.unpause_seen >= PAUSE_CLEAR_FRAMES {
                 self.clear_pause(second, source::OVERLAY_GONE);
+                // The HUD is back, and a hidden end counts the seconds without one from here.
+                self.last_gameplay_full = self.last_gameplay_full.map(|_| second);
             }
             return;
         }
@@ -1193,7 +1223,12 @@ impl Tracker {
             .map(|r| r.map_number)
             .max()
             .unwrap_or(0);
-        self.riot.map_number(highest)
+        let mut number = self.riot.map_number(highest);
+        // Riot has completed games that this process never saw.
+        while self.riot.game_state(number).as_deref() == Some(game_state::COMPLETED) {
+            number += 1;
+        }
+        number
     }
 
     /// Accumulates corroborated mid-map reads into a join series, and opens a run at
@@ -1658,7 +1693,8 @@ impl Tracker {
             }
         });
         self.maps[idx].contender = Some(c);
-        let age = second - c.since;
+        // Clips shown between the overlays of a pause are no evidence that play went on.
+        let age = self.unpaused_since(Some(c.since), c.paused_at_start, second);
         if self.pause.is_some()
             || age < CONTENDER_MIN_SECONDS
             || c.reads < CONTENDER_MIN_READS
@@ -1666,28 +1702,37 @@ impl Tracker {
         {
             return;
         }
+        let match_id = self.maps[idx].match_id.clone();
+        let strip_game = self.veto_number(&match_id, &self.last_strip);
+        let strip_read = self.last_strip_second >= c.opened && !self.last_strip.is_empty();
+        // The strip names a later game when the next one was not on screen.
+        let number = (self.maps[idx].map_number + 1).max(if strip_read { strip_game } else { 0 });
+        let name = self.veto_name(&match_id, number);
+        let opening = c.first == Score::default();
         // A series whose 0-0 showed the strip of the run's own or an earlier veto game
         // is a replay or recap of a past map's opening: neither a boundary nor a correction.
-        let strip_game = self.veto_number(&self.maps[idx].match_id, &self.last_strip);
-        if self.last_strip_second >= c.opened
-            && (1..=self.maps[idx].map_number).contains(&strip_game)
-        {
+        if opening && strip_read && (1..number).contains(&strip_game) {
             return;
         }
+        // The strip names the next map or, where the veto does not know that one, a new map.
+        // As at 0-0, a strip that reads as it did when the run began is evidence of neither.
+        let baseline = &self.maps[idx].strip_at_start;
+        let next_strip = strip_read
+            && !self.last_strip.eq_ignore_ascii_case(baseline)
+            && (strip_game == number
+                || (name.is_empty() && strip_game == 0 && !baseline.is_empty()));
         // At match point, or with a side on `LATE_ROUNDS` or more (the strip gate's `late`),
-        // a series that opened at 0-0 and is at most half the run's rounds is the next
-        // map's opening, not a correction: the map ends as it would at the next map's
-        // start, and that map starts at the series' score when the veto names it. A
-        // series that opened mid-map corrects a false high score.
+        // a series under the next map's strip, or one that opened at 0-0 and is at most half
+        // the run's rounds, is the next map, not a correction: the map ends as it would at
+        // the next map's start, and that map starts at the series' score when the veto names
+        // it. Any other series is a correction.
         if (!self.maps[idx].match_point_leader().is_empty()
             || run_score.left.max(run_score.right) >= LATE_ROUNDS)
-            && c.first == Score::default()
-            && 2 * (c.latest.left + c.latest.right) <= run_score.left + run_score.right
+            && (next_strip
+                || opening
+                    && 2 * (c.latest.left + c.latest.right) <= run_score.left + run_score.right)
         {
             self.close_at_next_map(idx, second);
-            let match_id = self.maps[idx].match_id.clone();
-            let number = self.maps[idx].map_number + 1;
-            let name = self.veto_name(&match_id, number);
             if !name.is_empty() && !self.series_decided(&match_id) {
                 // A strip that named this map gives the next boundary a baseline.
                 let strip = if self.last_strip.eq_ignore_ascii_case(&name) {
@@ -1808,7 +1853,10 @@ impl Tracker {
         let Some(idx) = self.active else {
             return;
         };
-        if self.maps[idx].ended {
+        // An ended run keeps its sides, but it is still published. That needs Riot's codes, and a
+        // pending reversal that Riot took back must not hold its final score.
+        let run = &self.maps[idx];
+        if run.ended && !run.provisional && run.reversal_since.is_none() {
             return;
         }
         let game = self.riot_game(idx);
@@ -1828,6 +1876,8 @@ impl Tracker {
         let sides = if self.maps[idx].provisional {
             match sides {
                 Some(sides) => sides,
+                // An ended run cannot take a reversal later, so it waits for explicit sides.
+                None if self.maps[idx].ended => return,
                 // Riot's details have arrived but list no explicit sides yet; its
                 // listed teams are the first usable identity.
                 None => self.riot.listed_order(&match_id),
@@ -1851,6 +1901,9 @@ impl Tracker {
                     );
                     self.maps[idx].reversal_since = None;
                 }
+                return;
+            }
+            if self.maps[idx].ended {
                 return;
             }
             if self.maps[idx].reversal_since.is_none() {
@@ -2070,9 +2123,16 @@ impl Tracker {
             self.maps[idx].score = held;
             self.maps[idx].held = None;
         }
+        // Riot gives no score, so the last round is only known when no other can be missing. The
+        // end armed when the HUD had gone: what follows is the wait for Riot, not play. A pause
+        // that is still on ended unseen, so its seconds can be play.
+        let gone = self.pending_since.unwrap_or(second);
+        let unread =
+            self.known_play_seconds(idx, gone) + self.paused_total(gone) - self.paused_seconds;
         let exact = !self.maps[idx].guessed
             && !winner.is_empty()
-            && winner == self.maps[idx].match_point_leader();
+            && winner == self.maps[idx].match_point_leader()
+            && max_gain(unread) == 1;
         if exact && winner == self.maps[idx].left_code {
             self.maps[idx].score.left += 1;
         } else if exact {

@@ -4,7 +4,8 @@
 #
 #   scripts/check.sh [STEP]...
 #
-# It needs curl, zstd and uv. The commits after BASE (default origin/master) are the pull request.
+# It needs curl, zstd and uv, and what decode/build-ffmpeg.sh needs. The commits after BASE (default
+# origin/master) are the pull request.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

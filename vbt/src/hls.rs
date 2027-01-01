@@ -1,8 +1,7 @@
 //! The HLS reader. It resolves a Twitch channel or video to its media playlist with the
 //! requests streamlink makes, and has streamlink do it when that fails and for other pages.
-//! It then follows the playlist and writes its segments to the decoder, so no Python process
-//! stays resident. Stitched ads are skipped by streamlink's rules. Every stream is thinned on
-//! its way to the decoder.
+//! It then follows the playlist and hands its segments to the decoder, so no Python process
+//! stays resident. Stitched ads are skipped by streamlink's rules.
 //!
 //! A score is published 3.0 s after it changes (1.9 s on a low-latency channel), against
 //! 6.5 s through streamlink's defaults.
@@ -20,12 +19,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::io::AsyncReadExt;
+use tokio::process::ChildStdout;
 use tokio::sync::mpsc::{Sender, channel};
 
-use crate::stream::{PIPE_BYTES, Pipeline, STALL_TIMEOUT};
-use crate::thin::Thinner;
+use crate::stream::{Pipeline, READ_BYTES, STALL_TIMEOUT};
 
 const STREAMLINK: &str = "streamlink";
 /// Only these pages are resolved without streamlink.
@@ -101,8 +99,6 @@ struct Resolved {
 struct Segment {
     sequence: u64,
     uri: String,
-    /// The header of the fragmented MP4 that the segment continues.
-    map: Option<String>,
     duration: Duration,
     ad: bool,
     prefetch: bool,
@@ -124,35 +120,46 @@ type Fetched = (Url, Playlist);
 /// there was one.
 type Found = (Client, Url, Option<Fetched>);
 
+/// Bytes of the stream, and what it is.
+pub struct Chunk {
+    pub bytes: Vec<u8>,
+    pub low_latency: bool,
+    pub anchor_large: bool,
+}
+
 /// The decoder's input.
 struct Decoder {
-    input: ChildStdin,
-    thinner: Thinner,
-    /// The fragmented MP4 header written last.
-    map: Option<Url>,
+    chunks: Sender<Chunk>,
+    low_latency: bool,
+    anchor_large: bool,
 }
 
 impl Decoder {
-    async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.map.is_some() {
-            return self.input.write_all(bytes).await;
-        }
-        self.input.write_all(&self.thinner.push(bytes)).await
+    async fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let chunk = Chunk {
+            bytes,
+            low_latency: self.low_latency,
+            anchor_large: self.anchor_large,
+        };
+        self.chunks
+            .send(chunk)
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 }
 
 /// Feeds the stream of the page `source` to the decoder until the stream ends or fails.
 /// streamlink pipes a stream this reader does not support.
-pub async fn feed(source: &str, input: std::process::ChildStdin) -> io::Result<()> {
+pub async fn feed(source: &str, chunks: Sender<Chunk>) -> io::Result<()> {
     let mut decoder = Decoder {
-        input: ChildStdin::from_std(input)?,
-        thinner: Thinner::default(),
-        map: None,
+        chunks,
+        low_latency: false,
+        anchor_large: false,
     };
     if !read(source, &mut decoder).await? {
-        pipe(source, &mut decoder).await?;
+        pipe(source, &decoder).await?;
     }
-    decoder.input.write_all(&decoder.thinner.finish()).await
+    Ok(())
 }
 
 /// Starts streamlink for the stream of the page `source`. Dropping it kills and reaps it.
@@ -164,13 +171,13 @@ fn streamlink(options: &[&str], source: &str) -> io::Result<(Pipeline, ChildStdo
         .stdout(Stdio::piped())
         .spawn()?;
     let stdout = streamlink.stdout.take();
-    let streamlink = Pipeline(vec![streamlink]);
+    let streamlink = Pipeline(streamlink);
     let stdout = stdout.ok_or_else(|| io::Error::other("streamlink stdout unavailable"))?;
     Ok((streamlink, ChildStdout::from_std(stdout)?))
 }
 
 /// Copies the stream that streamlink writes to the decoder.
-async fn pipe(source: &str, decoder: &mut Decoder) -> io::Result<()> {
+async fn pipe(source: &str, decoder: &Decoder) -> io::Result<()> {
     tracing::info!(stream = source, "streamlink pipes this stream");
     let (mut streamlink, mut stdout) = streamlink(
         &[
@@ -189,15 +196,15 @@ async fn pipe(source: &str, decoder: &mut Decoder) -> io::Result<()> {
         ],
         source,
     )?;
-    let mut buf = vec![0; PIPE_BYTES];
+    let mut buf = vec![0; READ_BYTES];
     loop {
         match stdout.read(&mut buf).await? {
             0 => break,
-            read => decoder.write(&buf[..read]).await?,
+            read => decoder.write(buf[..read].to_vec()).await?,
         }
     }
     let status = loop {
-        match streamlink.0[0].try_wait()? {
+        match streamlink.0.try_wait()? {
             Some(status) => break status,
             None => tokio::time::sleep(RETRY).await,
         }
@@ -234,42 +241,27 @@ async fn read(source: &str, decoder: &mut Decoder) -> io::Result<bool> {
     let (listed, mut unread) = channel(LIVE_EDGE);
     let write = async {
         let mut next = 0_u128;
+        // The prefetch segment that was not read whole, and how many of its bytes were written.
+        // Until it is finished no prefetch segment is read, or its rest would be lost.
         let mut partial: Option<(u64, usize)> = None;
-        while let Some((sequence, map, low_latency, prefetch, url)) = unread.recv().await {
-            if u128::from(sequence) < next {
+        while let Some((sequence, low_latency, prefetch, url)) = unread.recv().await {
+            if u128::from(sequence) < next || (prefetch && partial.is_some()) {
                 continue;
             }
             if next == 0 && partial.is_none() {
-                decoder.thinner.anchor = low_latency;
-                decoder.thinner.anchor_large = true;
-            }
-            if let Some(map) = map {
-                match decoder.map.as_ref() {
-                    Some(old) if old != &map => {
-                        return Err(io::Error::other("the MP4 header changed"));
-                    }
-                    None => {
-                        decoder.map = Some(map.clone());
-                        let (written, complete) = copy(&client, map, decoder, 0, ATTEMPTS).await?;
-                        if !complete || written == 0 {
-                            return Err(io::Error::other("the MP4 header cannot be read"));
-                        }
-                    }
-                    Some(_) => {}
-                }
+                decoder.low_latency = low_latency;
+                decoder.anchor_large = true;
             }
             let start = partial
                 .filter(|(seq, _)| *seq == sequence)
                 .map_or(0, |(_, written)| written);
             let attempts = if prefetch { 1 } else { ATTEMPTS };
             let (written, complete) = copy(&client, url, decoder, start, attempts).await?;
-            if written > 0 {
-                if complete || !prefetch {
-                    partial = None;
-                    next = u128::from(sequence) + 1;
-                } else {
-                    partial = Some((sequence, written));
-                }
+            partial = None;
+            if written > 0 && (complete || !prefetch) {
+                next = u128::from(sequence) + 1;
+            } else if prefetch {
+                partial = Some((sequence, written));
             }
         }
         Ok(())
@@ -542,14 +534,14 @@ fn rendition(list: &str) -> Option<(String, &str)> {
 }
 
 /// Sends on every new segment but the ads until the stream ends, beginning with the playlist
-/// that was read `first`, if any. A prefetch segment is sent on again once it is finished,
-/// since it may not have been readable before. Returns `false` when the playlist is not
-/// supported.
+/// that was read `first`, if any. A prefetch segment is sent on again with each newly finished
+/// segment and once it is finished itself, since it may not have been read before. Returns
+/// `false` when the playlist is not supported.
 async fn follow(
     client: &Client,
     url: &Url,
     mut first: Option<Fetched>,
-    listed: Sender<(u64, Option<Url>, bool, bool, Url)>,
+    listed: Sender<(u64, bool, bool, Url)>,
 ) -> io::Result<bool> {
     let mut finished: Option<u128> = None;
     let mut prefetched: Option<u128> = None;
@@ -591,14 +583,15 @@ async fn follow(
                         tracing::warn!(?next, segment.sequence, "segments went by unread");
                     }
                     *next = Some(seq + 1);
+                    if !segment.prefetch {
+                        prefetched = None;
+                    }
                     due = requested + segment.duration.saturating_sub(margin);
                     early = QUIET.min(margin * 2);
                     if !segment.ad {
                         let address = |uri: &String| base.join(uri).map_err(io::Error::other);
-                        let map = segment.map.as_ref().map(address).transpose()?;
                         let listing = (
                             segment.sequence,
-                            map,
                             low_latency,
                             segment.prefetch,
                             address(&segment.uri)?,
@@ -672,7 +665,7 @@ async fn fetch(client: &Client, url: &Url) -> Result<Fetched, (bool, io::Error)>
 async fn copy(
     client: &Client,
     url: Url,
-    decoder: &mut Decoder,
+    decoder: &Decoder,
     mut written: usize,
     attempts: u32,
 ) -> io::Result<(usize, bool)> {
@@ -686,8 +679,8 @@ async fn copy(
                     Ok(Some(mut chunk)) => {
                         let fresh = chunk.split_off(skip.min(chunk.len()));
                         skip -= chunk.len();
-                        decoder.write(&fresh).await?;
                         written += fresh.len();
+                        decoder.write(fresh.into()).await?;
                     }
                     Ok(None) => return Ok((written, true)),
                     Err(error) => break error,
@@ -698,12 +691,7 @@ async fn copy(
         // The URL carries the session's token; it stays out of the log.
         tracing::warn!(attempt, written, error = ?error.without_url(), "segment request failed");
         if attempt == attempts {
-            // Past a cut ffmpeg finds its way in a transport stream, but not in an MP4.
-            return if written > 0 && attempts == ATTEMPTS && decoder.map.is_some() {
-                Err(io::Error::other("an MP4 fragment was cut short"))
-            } else {
-                Ok((written, false))
-            };
+            return Ok((written, false));
         }
         attempt += 1;
         tokio::time::sleep(RETRY).await;
@@ -728,7 +716,6 @@ impl Playlist {
         let mut sequence = Some(0_u64);
         let mut date: Option<OffsetDateTime> = None;
         let mut ads: Vec<(OffsetDateTime, Option<OffsetDateTime>)> = Vec::new();
-        let mut map = None;
         let mut info = (Duration::ZERO, "");
         let mut discontinuity = false;
         for line in text.lines().map(str::trim) {
@@ -737,11 +724,6 @@ impl Playlist {
                 "#EXT-X-MEDIA-SEQUENCE" => sequence = Some(value.parse().unwrap_or(0)),
                 "#EXT-X-ENDLIST" => playlist.ended = true,
                 "#EXT-X-BYTERANGE" => playlist.unsupported = true,
-                "#EXT-X-MAP" => {
-                    let attributes = attributes(value);
-                    playlist.unsupported |= attributes.contains_key("BYTERANGE");
-                    map = attributes.get("URI").map(ToString::to_string);
-                }
                 "#EXT-X-KEY" => playlist.unsupported |= !value.contains("METHOD=NONE"),
                 "#EXT-X-PROGRAM-DATE-TIME" => date = OffsetDateTime::parse(value, &Rfc3339).ok(),
                 "#EXT-X-DATERANGE" => ads.extend(ad_range(value)),
@@ -769,7 +751,6 @@ impl Playlist {
                     playlist.segments.push(Segment {
                         sequence: current,
                         uri: if prefetch { value } else { line }.to_string(),
-                        map: map.clone(),
                         duration,
                         ad: title.contains("Amazon")
                             || date.is_some_and(in_ad)
@@ -831,3 +812,6 @@ fn seconds(value: &str) -> Option<Duration> {
 fn after(date: OffsetDateTime, duration: Duration) -> Option<OffsetDateTime> {
     date.checked_add(duration.try_into().ok()?)
 }
+
+#[cfg(test)]
+mod tests;

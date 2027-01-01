@@ -511,3 +511,6 @@ fn integral(gray: &[u8], w: usize, value: impl Fn(i64) -> i64) -> Vec<i64> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;

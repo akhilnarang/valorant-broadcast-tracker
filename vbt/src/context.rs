@@ -128,7 +128,8 @@ pub async fn watch_context(source: Arc<ContextSource>, riot: LiveRiot) {
     loop {
         tokio::time::sleep(CONTEXT_POLL).await;
         let match_id = riot.match_id();
-        if !riot.live_now() || match_id.is_empty() {
+        // Until Riot's details arrive, the teams are the placeholders.
+        if !riot.live_now() || !riot.has_event() || match_id.is_empty() {
             continue;
         }
         let codes: Vec<String> = riot

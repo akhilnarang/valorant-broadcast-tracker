@@ -151,6 +151,8 @@ fn candidate_score(
 
 #[cfg(test)]
 mod tests {
+    use tear_pbt::prelude::*;
+
     use super::*;
 
     fn classes() -> HashMap<char, usize> {
@@ -221,5 +223,47 @@ mod tests {
         .unwrap();
         assert_eq!(best.index, 1);
         assert!((best.margin - (0.8f64.ln() - 0.05f64.ln())).abs() < 1e-6);
+    }
+
+    /// A word of up to 4 letters scores the log of the summed probability of every path over 1
+    /// to 5 timesteps that reads as it. A path has one class per timestep: repeats of a class
+    /// are one letter, and blanks are none.
+    #[tear_pbt::test(runs = 400)]
+    fn a_score_sums_every_path_that_reads_as_the_word() {
+        const LETTERS: [char; 3] = ['a', 'b', '5'];
+        let row = gens::vec(gens::u32_range(0..=4), 4).map(|weights| {
+            let sum = weights.iter().sum::<u32>().max(1);
+            weights.into_iter().map(move |w| w as f32 / sum as f32)
+        });
+        property(
+            (
+                gens::vec(row, 1..=5),
+                gens::string_of(gens::constant_from(LETTERS), 0..=4),
+            ),
+            |_cx, (rows, word)| {
+                let steps = rows.len();
+                let probs: Vec<f32> = rows.into_iter().flatten().collect();
+                let mut sum = 0f64;
+                for n in 0..4usize.pow(steps as u32) {
+                    let path: Vec<usize> = (0..steps).map(|t| n >> (2 * t) & 3).collect();
+                    let mut letters = path.clone();
+                    letters.dedup();
+                    letters.retain(|c| *c != 0);
+                    if letters.iter().map(|c| LETTERS[c - 1]).eq(word.chars()) {
+                        sum += (0..steps)
+                            .map(|t| log_prob(probs[t * 4 + path[t]]).exp())
+                            .product::<f64>();
+                    }
+                }
+                let score = score(&probs, 4, steps, &extension(&word, &classes()).unwrap());
+                let want = sum.ln();
+                // Both are -inf when no path is long enough for the word.
+                prop_assert!(
+                    score == want || (score - want).abs() < 1e-6,
+                    "{score}, but the paths sum to {want}"
+                );
+            },
+        )
+        .check();
     }
 }

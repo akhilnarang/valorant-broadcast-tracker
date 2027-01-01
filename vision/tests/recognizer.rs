@@ -53,6 +53,14 @@ fn test_plates_and_map_strip() {
     let strip = summit.crop_raw(MAP_STRIP);
     assert_eq!(recognizer.map(&strip), "Summit", "summit 5-12 strip");
 
+    // The 2 of this right 12 fades out in column 746, so a box that ends there hands the
+    // readers a cut digit.
+    let plate = summit.crop(SCORE_RIGHT);
+    assert!(
+        plate.gray().chunks(plate.w).all(|r| r[plate.w - 1] < 100),
+        "summit 5-12 right plate cuts its last digit"
+    );
+
     let ticker = load_named(&frames_dir(), "prx-g2-lotus-ticker.jpg");
     let strip = ticker.crop_raw(MAP_STRIP);
     assert_eq!(recognizer.map(&strip), "Lotus", "live ticker strip");

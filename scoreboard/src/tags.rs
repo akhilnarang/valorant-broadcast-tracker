@@ -39,7 +39,8 @@ pub const TAG_PER_CHAR: f64 = -1.5;
 ///
 /// The HUD's condensed font makes the model drop a narrow `T`, so TL decodes as `L` and
 /// T1 as `1`. Widening the gray crop separates the glyphs. Each stretched variant costs
-/// another model run: a two-tag read takes about 6 ms raw and 30 ms with both stretches.
+/// another model run for each line still unread: a two-tag read takes about 6 ms raw and
+/// 30 ms with both stretches.
 pub const STRETCHES: [f64; 3] = [1.0, 1.3, 1.8];
 /// Edge pixels added on each side of a stretched crop, so the stretched glyphs at the
 /// window's edges are not cut off at the tensor border.
@@ -97,20 +98,21 @@ impl Reader {
         let mut pending = [true, true];
         for stretch in STRETCHES {
             let todo: Vec<usize> = (0..2).filter(|&side| pending[side]).collect();
-            if todo.is_empty() {
-                break;
-            }
-            let rects = todo.iter().map(|&side| [TAG_LEFT, TAG_RIGHT][side]);
-            let windows = match self.windows(frame, rects, stretch) {
-                Ok(windows) => windows,
-                Err(error) => {
-                    dlog!("tags: inference failed: {error}");
-                    break;
+            // A shared batch pads the left line to the width of the right one, which changes how
+            // it reads, so a retry runs alone whether or not the other line needs one too.
+            for run in todo.chunks(if stretch == 1.0 { 2 } else { 1 }) {
+                let rects = run.iter().map(|&side| [TAG_LEFT, TAG_RIGHT][side]);
+                let windows = match self.windows(frame, rects, stretch) {
+                    Ok(windows) => windows,
+                    Err(error) => {
+                        dlog!("tags: inference failed: {error}");
+                        return reads;
+                    }
+                };
+                for (&side, (probs, t)) in run.iter().zip(windows) {
+                    reads[side] = self.side(&probs, t, &a, &b);
+                    pending[side] = reads[side].code.is_empty();
                 }
-            };
-            for (side, (probs, t)) in todo.into_iter().zip(windows) {
-                reads[side] = self.side(&probs, t, &a, &b);
-                pending[side] = reads[side].code.is_empty();
             }
         }
         reads

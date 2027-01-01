@@ -4,13 +4,20 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use vbt::push::{Config, Context, Pusher, TOKEN_BYTES};
-use vbt::tracker::{Pause, ScoreMap, Status, Team};
+use serde_json::{Value, json};
+use tear_pbt::prelude::*;
+use tokio::runtime::Runtime;
+use vbt::context::{CONTEXT_POLL, ContextSource, watch_context};
+use vbt::push::{Config, Context, Pusher, SocketPublisher, TOKEN_BYTES, read_dotenv};
+use vbt::riot::{LiveRiot, MatchDetails, RiotState, TeamDetails};
+use vbt::tracker::{MapOrder as _, MapRun, Pause, Score, ScoreMap, Status, Team, Tracker};
+use vbt_vision::templates::Templates;
 
 /// One request the fake backend saw.
 #[derive(Debug, Clone)]
@@ -24,9 +31,14 @@ struct Captured {
 
 type Handler = Arc<dyn Fn(Captured) -> (u16, &'static str, Vec<u8>) + Send + Sync>;
 
-/// Serves the handler over the Unix socket at `path`.
-fn unix_server(path: &Path, handler: Handler) {
-    let listener = UnixListener::bind(path).expect("bind unix socket");
+/// The name of the backend's socket in a test's directory.
+const SOCKET: &str = "s.sock";
+const CODES: [&str; 2] = ["TL", "G2"];
+const MATCHES: [&str; 2] = ["A", "B"];
+
+/// Serves the handler over the Unix socket in `dir`.
+fn unix_server(dir: &Path, handler: Handler) {
+    let listener = UnixListener::bind(dir.join(SOCKET)).expect("bind unix socket");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else {
@@ -123,6 +135,31 @@ fn score(entries: &[(&str, i32)]) -> ScoreMap {
         .collect()
 }
 
+/// A backend in `dir` that answers every request with the status in the first value and passes the
+/// request to the second.
+fn recording_backend(dir: &Path) -> (Arc<AtomicU16>, Receiver<Captured>) {
+    let status = Arc::new(AtomicU16::new(204));
+    let answer = status.clone();
+    let (tx, rx) = channel();
+    unix_server(
+        dir,
+        Arc::new(move |request| {
+            let _ = tx.send(request);
+            (answer.load(Ordering::SeqCst), "X", Vec::new())
+        }),
+    );
+    (status, rx)
+}
+
+fn pusher(dir: &Path) -> Pusher {
+    Pusher::new(Config {
+        socket: dir.join(SOCKET).to_string_lossy().into_owned(),
+        token_file: dir.join("video-token").to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
 // The token file holds the token and has mode 0600.
 #[test]
 fn test_write_token_creates_and_forces_0600() {
@@ -180,22 +217,16 @@ fn test_second_live_writer_fails_on_lock() {
 #[tokio::test]
 async fn test_publish_writes_score_over_unix_socket() {
     let dir = temp_dir("publish");
-    let socket = dir.join("s.sock");
     let (tx, rx) = std::sync::mpsc::channel::<Captured>();
     unix_server(
-        &socket,
+        &dir,
         Arc::new(move |request| {
             let _ = tx.send(request);
             (204, "No Content", Vec::new())
         }),
     );
 
-    let mut pusher = Pusher::new(Config {
-        socket: socket.to_string_lossy().into_owned(),
-        token_file: dir.join("video-token").to_string_lossy().into_owned(),
-        ..Default::default()
-    })
-    .unwrap();
+    let mut pusher = pusher(&dir);
     assert!(
         pusher.config.enabled(),
         "enabled with socket and token file"
@@ -310,14 +341,132 @@ async fn test_publish_writes_score_over_unix_socket() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What changes between two frames.
+#[derive(Clone, Debug, Arbitrary)]
+enum Step {
+    #[arbitrary(weight = 5)]
+    Score(
+        #[arbitrary(with = gens::i32_range(0..=2))] i32,
+        #[arbitrary(with = gens::i32_range(0..=2))] i32,
+    ),
+    #[arbitrary(weight = 5)]
+    Wait(#[arbitrary(with = gens::constant_from([0, 1, 29, 30, 31]))] i64),
+    /// The status the backend answers from now on. 0 is no HTTP status, so that answer is broken.
+    #[arbitrary(weight = 5)]
+    Answer(#[arbitrary(with = gens::constant_from([204, 200, 401, 503, 0]))] u16),
+    NextMap,
+    EndMap,
+    SwapSides,
+    /// Starts a pause, or ends the one that is on.
+    Pause,
+    /// The backend's socket goes away.
+    Down,
+}
+
+// The README's push contract over time: a new state is written at once and an unchanged one every
+// 30 s. An answer that is not 204, or none, delays no later write and brings no extra one.
+#[tear_pbt::test(runs = 150)]
+fn test_every_change_is_written_once_whatever_the_backend_answers() {
+    let dir = temp_dir("changes");
+    let (socket, away) = (dir.join(SOCKET), dir.join("away"));
+    let (answer, requests) = recording_backend(&dir);
+    let pusher = Arc::new(pusher(&dir));
+    let runtime = Runtime::new().unwrap();
+    property(gens::vec(Step::arbitrary(), 1..=20), |_cx, steps| {
+        let _ = std::fs::rename(&away, &socket);
+        answer.store(204, Ordering::SeqCst);
+        let mut tracker = Tracker::new(
+            Templates::default(),
+            None,
+            Box::new(LiveRiot::default()),
+            Some(Box::new(SocketPublisher::new(
+                pusher.clone(),
+                runtime.handle().clone(),
+            ))),
+            None,
+        );
+        tracker.maps.push(MapRun {
+            left_code: CODES[0].into(),
+            right_code: CODES[1].into(),
+            map_number: 1,
+            ..Default::default()
+        });
+        let start = Instant::now();
+        let mut second = 0;
+        let mut last: Option<(Value, i64)> = None;
+        for step in steps {
+            let run = &mut tracker.maps[0];
+            match step {
+                Step::Score(left, right) => run.score = Score { left, right },
+                Step::Wait(seconds) => second += seconds,
+                Step::Answer(status) => {
+                    let _ = std::fs::rename(&away, &socket);
+                    answer.store(status, Ordering::SeqCst);
+                }
+                Step::NextMap => run.map_number += 1,
+                Step::EndMap => run.ended = true,
+                Step::SwapSides => std::mem::swap(&mut run.left_code, &mut run.right_code),
+                Step::Pause => {
+                    tracker.pause = tracker.pause.is_none().then(|| Pause {
+                        kind: "timeout".into(),
+                        reason: String::new(),
+                        since: second,
+                    });
+                }
+                Step::Down => {
+                    let _ = std::fs::rename(&socket, &away);
+                }
+            }
+            run.last_read_second = second;
+            let team = |code: &str, score: i32, side: &str| {
+                json!({"code": code, "name": code, "score": score, "side": side})
+            };
+            let mut teams = [
+                team(&run.left_code, run.score.left, "blue"),
+                team(&run.right_code, run.score.right, "red"),
+            ];
+            teams.sort_by_key(|team| team["code"].to_string());
+            let mut state = json!({
+                "status": if run.ended { "error" } else { "ok" },
+                "map_number": run.map_number,
+                "teams": teams,
+            });
+            if let Some(pause) = &tracker.pause {
+                state["pause"] = json!({"kind": pause.kind, "since": pause.since});
+            }
+            let due = last
+                .as_ref()
+                .is_none_or(|(sent, at)| *sent != state || second - at >= 30);
+
+            tracker.now = Box::new(move || start + Duration::from_secs(second.unsigned_abs()));
+            tracker.publish_run(0, second);
+
+            let bodies: Vec<Value> = requests
+                .try_iter()
+                .map(|request| {
+                    let mut body: Value = serde_json::from_slice(&request.body).unwrap();
+                    body.as_object_mut().unwrap().remove("observed_at");
+                    body
+                })
+                .collect();
+            let written = due && socket.exists();
+            prop_assert_eq!(bodies, vec![state.clone(); usize::from(written)]);
+            if due {
+                last = Some((state, second));
+            }
+        }
+    })
+    .check();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // A backend that refuses the score fails the publish.
 #[tokio::test]
 async fn test_publish_rejects_non_204() {
     let dir = temp_dir("reject");
-    let socket = dir.join("s.sock");
     // A huge error body that never finishes must return after its first 200
     // bytes, not consume the whole response or wait for the request timeout.
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = UnixListener::bind(dir.join(SOCKET)).unwrap();
     let (release, held) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -328,12 +477,7 @@ async fn test_publish_rejects_non_204() {
         stream.write_all(&prefix).unwrap();
         let _ = held.recv_timeout(Duration::from_secs(5));
     });
-    let pusher = Pusher::new(Config {
-        socket: socket.to_string_lossy().into_owned(),
-        token_file: dir.join("video-token").to_string_lossy().into_owned(),
-        ..Default::default()
-    })
-    .unwrap();
+    let pusher = pusher(&dir);
     let error = tokio::time::timeout(
         Duration::from_secs(1),
         pusher.publish(
@@ -370,14 +514,29 @@ async fn test_publish_rejects_non_204() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The README's push contract: only the answer 204 counts as stored.
+#[tokio::test]
+async fn test_only_204_counts_as_stored() {
+    let dir = temp_dir("stored");
+    let (answer, _) = recording_backend(&dir);
+    let pusher = pusher(&dir);
+    for status in 200..600 {
+        answer.store(status, Ordering::SeqCst);
+        let result = pusher
+            .publish(1, &score(&[("LOUD", 3)]), &[], "", Status::Ok, None)
+            .await;
+        assert_eq!(result.is_ok(), status == 204, "{status}: {result:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // The context request and its answer, in live and read-only mode.
 #[tokio::test]
 async fn test_fetch_context_over_unix_socket() {
     let dir = temp_dir("context");
-    let socket = dir.join("s.sock");
     let (tx, rx) = std::sync::mpsc::channel::<Captured>();
     unix_server(
-        &socket,
+        &dir,
         Arc::new(move |request| {
             let _ = tx.send(request);
             (
@@ -388,12 +547,7 @@ async fn test_fetch_context_over_unix_socket() {
             )
         }),
     );
-    let mut pusher = Pusher::new(Config {
-        socket: socket.to_string_lossy().into_owned(),
-        token_file: dir.join("video-token").to_string_lossy().into_owned(),
-        ..Default::default()
-    })
-    .unwrap();
+    let mut pusher = pusher(&dir);
     let got = pusher
         .fetch_context(&["LOUD".to_string(), "EDG".to_string()])
         .await
@@ -457,9 +611,8 @@ async fn test_fetch_context_over_unix_socket() {
 #[tokio::test]
 async fn test_fetch_context_rejects_404() {
     let dir = temp_dir("context404");
-    let socket = dir.join("s.sock");
     unix_server(
-        &socket,
+        &dir,
         Arc::new(|_| {
             (
                 404,
@@ -473,12 +626,7 @@ async fn test_fetch_context_rejects_404() {
             )
         }),
     );
-    let pusher = Pusher::new(Config {
-        socket: socket.to_string_lossy().into_owned(),
-        token_file: dir.join("video-token").to_string_lossy().into_owned(),
-        ..Default::default()
-    })
-    .unwrap();
+    let pusher = pusher(&dir);
     let error = pusher
         .fetch_context(&[])
         .await
@@ -503,26 +651,119 @@ async fn test_fetch_context_rejects_404() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A map takes its name only from an answer that was fetched for its match and that names both teams
+// asked for. Any other answer leaves the last name in place.
+#[tear_pbt::test(runs = 200)]
+fn test_context_names_only_the_maps_of_its_match() {
+    let dir = temp_dir("names");
+    let answer = Arc::new(Mutex::new((404, Vec::new())));
+    let answers = answer.clone();
+    unix_server(
+        &dir,
+        Arc::new(move |_| {
+            let (status, body) = answers.lock().unwrap().clone();
+            (status, "X", body)
+        }),
+    );
+    let pusher = Arc::new(pusher(&dir));
+    let runtime = Runtime::new().unwrap();
+    let fetches = gens::tuple((
+        gens::usize_range(0..=1),
+        gens::constant_from([200, 200, 404]),
+        gens::constant_from([
+            (&CODES[..], true),
+            (&["g2 ", "tl", "Team Liquid"], true),
+            (&["TL", "EDG"], false),
+            (&[], false),
+        ]),
+        gens::vec(gens::constant_from(["Ascent", "Lotus", ""]), 0..=3),
+    ));
+    property(gens::vec(fetches, 1..=5), |_cx, fetches| {
+        let source = ContextSource::new(pusher.clone());
+        let mut named = [[""; 5]; 2];
+        for (at, status, (teams, ours), order) in fetches {
+            let body = json!({
+                "match_id": "9", "map_number": null, "map_order": order, "teams": teams,
+            });
+            *answer.lock().unwrap() = (status, body.to_string().into_bytes());
+            runtime.block_on(source.fetch(CODES.map(Into::into).into(), MATCHES[at].into()));
+            if status == 200 && ours {
+                named = [[""; 5]; 2];
+                named[at][1..=order.len()].copy_from_slice(&order);
+            }
+            prop_assert_eq!(
+                MATCHES.map(|id| [0, 1, 2, 3, 4].map(|game| source.map_name(id, game))),
+                named
+            );
+        }
+    })
+    .check();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Riot lists a new match in one answer and names its teams in the next, which comes 30 s later when
+// a request fails. When the watcher looked in between, it asked the backend for the placeholder
+// codes LEFT and RIGHT, and then waited 60 s before it asked for the real ones. Until then a map
+// had only the strip to name it.
+#[test]
+fn test_context_is_fetched_once_riot_names_the_teams() {
+    let dir = temp_dir("watch");
+    let (tx, rx) = channel();
+    unix_server(
+        &dir,
+        Arc::new(move |request| {
+            let _ = tx.send(request.raw_query);
+            let body = r#"{"match_id":"9","map_order":["Ascent"],"teams":["TL","G2"]}"#;
+            (200, "OK", body.into())
+        }),
+    );
+    let state = Arc::new(Mutex::new(RiotState {
+        live_now: true,
+        match_id: MATCHES[0].into(),
+        ..Default::default()
+    }));
+    let source = Arc::new(ContextSource::new(Arc::new(pusher(&dir))));
+    let runtime = Runtime::new().unwrap();
+    runtime.spawn(watch_context(
+        source.clone(),
+        LiveRiot::from_state(state.clone()),
+    ));
+    // The watcher looks once before the teams are there, and once after.
+    std::thread::sleep(CONTEXT_POLL * 3 / 2);
+    state.lock().unwrap().event = Some(MatchDetails {
+        teams: CODES
+            .map(|code| TeamDetails {
+                code: code.into(),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    });
+    let deadline = Instant::now() + CONTEXT_POLL * 2;
+    while source.map_name(MATCHES[0], 1).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        (source.map_name(MATCHES[0], 1), rx.try_iter().collect()),
+        ("Ascent".to_string(), vec!["codes=TL%2CG2".to_string()])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // A hung backend fails the publish after the 2 second timeout.
 #[tokio::test]
 async fn test_publish_times_out_on_hung_backend() {
     let dir = temp_dir("hung");
-    let socket = dir.join("s.sock");
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = Arc::new(std::sync::Mutex::new(held));
     unix_server(
-        &socket,
+        &dir,
         Arc::new(move |_| {
             let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
             (204, "No Content", Vec::new())
         }),
     );
-    let pusher = Pusher::new(Config {
-        socket: socket.to_string_lossy().into_owned(),
-        token_file: dir.join("video-token").to_string_lossy().into_owned(),
-        ..Default::default()
-    })
-    .unwrap();
+    let pusher = pusher(&dir);
     let start = Instant::now();
     let error = pusher
         .publish(1, &score(&[("LOUD", 3)]), &[], "", Status::Ok, None)
@@ -575,7 +816,7 @@ fn test_config_from_env() {
         "# the backend's socket\nexport BACKEND_SOCKET=\"/run/backend.sock\"\nVIDEO_TOKEN_FILE=video-token\nUNKNOWN=ignored\n",
     )
     .unwrap();
-    let values = vbt::push::read_dotenv(&path);
+    let values = read_dotenv(&path);
     assert_eq!(
         values.get("BACKEND_SOCKET").map(String::as_str),
         Some("/run/backend.sock")
@@ -609,4 +850,41 @@ fn test_config_from_env() {
         ("/run/override.sock", "override-token"),
         "environment must win over .env"
     );
+}
+
+// A `.env` value reads back as it was written: in quotes that it does not contain, or plain where
+// it needs none, with or without `export` and a comment. `VIDEO_TOKEN_FILE="video-token" # shared`
+// made vbt write its token to a file with the quotes in its name. `VIDEO_TOKEN_FILE= # off` turns
+// publishing off, but vbt took `# off` for the token file and published.
+#[tear_pbt::test(runs = 300)]
+fn test_dotenv_reads_back_any_value() {
+    let dir = temp_dir("dotenv-value");
+    let path = dir.join(".env");
+    let lines = gens::tuple((
+        gens::string_of(
+            gens::constant_from(['a', '/', ' ', '#', '=', '\'', '"']),
+            0..=6,
+        ),
+        gens::constant_from(["", "\"", "'"]),
+        gens::constant_from(["", "export "]),
+        gens::constant_from(["", " # off", " # it's \"off\""]),
+    ))
+    .filter(|(value, quote, ..)| {
+        if quote.is_empty() {
+            value.trim() == value && !value.contains(" #") && !value.starts_with(['\'', '"'])
+        } else {
+            !value.contains(quote)
+        }
+    });
+    property(lines, |_cx, (value, quote, export, comment)| {
+        let line = format!("{export}KEY={quote}{value}{quote}{comment}");
+        std::fs::write(&path, format!("# first\n\n{line}\nOTHER=1\n")).unwrap();
+        prop_assert_eq!(
+            read_dotenv(&path),
+            BTreeMap::from([("KEY".into(), value), ("OTHER".into(), "1".into())]),
+            "from the line {line}"
+        );
+    })
+    .check();
+    let _ = std::fs::remove_dir_all(&dir);
 }

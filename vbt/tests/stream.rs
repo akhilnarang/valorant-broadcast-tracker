@@ -7,19 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize as _;
+use tear_pbt::prelude::*;
 use vbt::context::teams_match;
 use vbt::hls::API_VARIABLE;
-use vbt::ledger::Ledger;
-use vbt::stream::{self, SOURCE_BENCH, SourcePool};
+use vbt::stream::{self, SOURCE_BENCH, SOURCE_FAILURES, SourcePool};
 use vbt::tracker::{Riot, ScoreMap, Sides, Team, Tracker};
 use vbt_vision::templates::Templates;
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// A parameter set that declares 9 pictures a second: 18 fields.
-const SET: [u8; 20] = [
-    0, 0, 1, 0x67, 66, 0, 30, 0xda, 0x72, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3, 1, 0x28,
-];
 
 #[test]
 fn test_source_pool_benches_and_recovers() {
@@ -37,6 +32,63 @@ fn test_source_pool_benches_and_recovers() {
     assert_eq!(pool.choose(now), "", "all benched");
     let later = now + SOURCE_BENCH + Duration::from_secs(1);
     assert_eq!(pool.choose(later), "a", "after the bench expires");
+}
+
+/// What happens to the chosen source.
+#[derive(Clone, Debug)]
+enum Connection {
+    Fails,
+    Ends,
+    Runs(u64),
+}
+
+// deploy/README.md: a source that fails three times in a row is left out for a while. No other
+// source is, and the pool stays with one until then.
+#[tear_pbt::test(runs = 1000)]
+fn test_source_pool_leaves_out_only_what_failed_in_a_row() {
+    let bench = SOURCE_BENCH.as_secs();
+    let connections = gens::constant_from([
+        Connection::Fails,
+        Connection::Fails,
+        Connection::Ends,
+        Connection::Runs(1),
+        Connection::Runs(bench - 1),
+        Connection::Runs(bench),
+    ]);
+    property(gens::vec(connections, 0..=30), |_cx, connections| {
+        let mut pool = SourcePool::new(&["a".to_string(), "b".to_string()]);
+        let mut now = Instant::now();
+        let mut failures = [0; 2];
+        let mut out_until = [now; 2];
+        let mut last = None;
+        for connection in connections {
+            let url = pool.choose(now);
+            let free = out_until.map(|until| until <= now);
+            let source = last
+                .filter(|source: &usize| free[*source])
+                .or_else(|| free.iter().position(|free| *free));
+            prop_assert_eq!(&url, source.map_or("", |source| ["a", "b"][source]));
+            last = source;
+            match (connection, source) {
+                (Connection::Runs(seconds), _) => now += Duration::from_secs(seconds),
+                (_, None) => {}
+                (Connection::Ends, Some(source)) => {
+                    pool.success(&url);
+                    failures[source] = 0;
+                }
+                (Connection::Fails, Some(source)) => {
+                    failures[source] += 1;
+                    let out = failures[source] == SOURCE_FAILURES;
+                    prop_assert_eq!(pool.fail(&url, now), out);
+                    if out {
+                        failures[source] = 0;
+                        out_until[source] = now + SOURCE_BENCH;
+                    }
+                }
+            }
+        }
+    })
+    .check();
 }
 
 // The context is bound by team codes, not match id.
@@ -76,18 +128,12 @@ fn program(dir: &std::path::Path, name: &str, script: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// A Riot boundary that cancels the run on its second liveness check.
-struct CancellingLive {
-    checks: Arc<AtomicUsize>,
-    cancel: vbt::cancel::CancellationFlag,
-}
+/// A Riot boundary with a live match. It counts how often the tracker asks for the match, which it
+/// does with every frame.
+struct Live(Arc<AtomicUsize>);
 
-impl Riot for CancellingLive {
+impl Riot for Live {
     fn live_now(&self) -> bool {
-        let checks = self.checks.fetch_add(1, Ordering::SeqCst) + 1;
-        if checks > 1 {
-            self.cancel.store(true, Ordering::SeqCst);
-        }
         true
     }
 
@@ -96,6 +142,7 @@ impl Riot for CancellingLive {
     }
 
     fn match_id(&self) -> String {
+        self.0.fetch_add(1, Ordering::SeqCst);
         String::new()
     }
 
@@ -128,156 +175,40 @@ impl Riot for CancellingLive {
     }
 }
 
-// A connection attempt that fails to open must still leave a lifecycle line, so
-// every source the runner tried is visible in a later debugging pass.
-#[test]
-fn test_failed_stream_open_records_stream_failed() {
-    let _guard = ENV_LOCK.lock().unwrap();
-    // An empty PATH makes ffmpeg unlaunchable, so opening the stream fails without
-    // touching the network.
-    let original = std::env::var_os("PATH");
-    let empty = std::env::temp_dir().join(format!("vbt-empty-path-{}", std::process::id()));
-    std::fs::create_dir_all(&empty).unwrap();
-    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
-    unsafe {
-        std::env::set_var("PATH", &empty);
-    }
-
-    let cancel: vbt::cancel::CancellationFlag = Arc::new(AtomicBool::new(false));
-    let live = CancellingLive {
-        checks: Arc::new(AtomicUsize::new(0)),
-        cancel: cancel.clone(),
-    };
-    let mut tracker = Tracker::new(
-        Templates::load_embedded().expect("templates"),
-        None,
-        Box::new(CancellingLive {
-            checks: Arc::new(AtomicUsize::new(0)),
-            cancel: cancel.clone(),
-        }),
-        None,
-        None,
-    );
-    let ledger_path = std::env::temp_dir().join(format!(
-        "vbt-stream-failed-{}-{}.jsonl",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let mut ledger = Ledger::open(ledger_path.to_str().unwrap()).expect("open ledger");
-    const SOURCE: &str = "https://example.invalid/stream";
-    {
-        let mut lifecycle =
-            |kind: &str, url: &str, second: i64| ledger.lifecycle(kind, url, second);
-        stream::live(
-            runtime().handle(),
-            &cancel,
-            &mut tracker,
-            &|_| Ok(()),
-            &live,
-            &[SOURCE.to_string()],
-            &mut lifecycle,
-        );
-    }
-    drop(ledger);
-
-    let data = std::fs::read_to_string(&ledger_path).expect("read ledger");
-    let _ = std::fs::remove_file(&ledger_path);
-    let mut kinds = Vec::new();
-    for raw in data.lines() {
-        let line: serde_json::Value = serde_json::from_str(raw).expect("decode line");
-        kinds.push(line["kind"].as_str().unwrap_or_default().to_string());
-        if line["kind"] == "stream_failed" {
-            assert_eq!(
-                line["stream"], SOURCE,
-                "stream_failed wants the attempted source"
-            );
-        }
-    }
-    assert!(
-        kinds.len() >= 2 && kinds[0] == "stream_connect" && kinds[1] == "stream_failed",
-        "ledger kinds = {kinds:?}, want a connect attempt followed by its failure"
-    );
-
-    // SAFETY: only Rust code reads the environment here, and std locks its accesses.
-    unsafe {
-        match original {
-            Some(path) => std::env::set_var("PATH", path),
-            None => std::env::remove_var("PATH"),
-        }
-    }
-    let _ = std::fs::remove_dir_all(&empty);
-}
-
-/// ffmpeg must get every broadcast segment once, from three behind live up to the one Twitch
+/// The decoder must get every broadcast segment once, from three behind live up to the one Twitch
 /// is still receiving, and no stitched ad: its frames would be read as broadcast. An ad ends
 /// at its `END-DATE`, or the video after it is lost. So is every segment of a channel whose
 /// prefetch segments are missing, unless they are read once finished. A truncated prefetch
 /// segment must resume from the finished one without duplicating or dropping bytes. A failed
-/// playlist request must back off for `RETRY`. Segments of fragmented MP4 are lost without its
-/// header, which must come once and first, and a header change mid-stream must reconnect. A
-/// sequence at `u64::MAX` must be delivered once without wrapping. vbt must find the 720p
-/// playlist without streamlink (including from `#EXT-X-MEDIA` names, spaced attributes, and
-/// skipping portrait variants), prefer `live` over smaller transcodes, report a 404 channel
+/// playlist request must back off for `RETRY`. A sequence at `u64::MAX` must be delivered once
+/// without wrapping. vbt must find the 720p playlist without streamlink (including from
+/// `#EXT-X-MEDIA` names, spaced attributes, and skipping portrait variants), prefer `live` over
+/// smaller transcodes, report a 404 channel
 /// as offline without calling streamlink, and still get there through streamlink when Twitch
-/// refuses the token or the page is not Twitch's. Of a low-latency stream ffmpeg must get no
-/// picture that a frame at each keyframe and one a second later do not need, also after many
-/// groups of 2.002 s. A keyframe of over 64 KB must get one more still there, without which
-/// ffmpeg held it back for 0.14 to 0.6 s. An ordinary stream above 720p must get the same
-/// frames: with its own, vbt and ffmpeg took 56.8 % of the CPU time at 1080p60 that they took
-/// before streams were thinned, and 44.1 % with low latency. One with stills must keep its
-/// frames: with the others, its scores would come 0.5 s later.
+/// refuses the token or the page is not Twitch's. Only a low-latency stream may be anchored at any
+/// size: with others, scores would come 0.5 s later. The frames of a stream must reach the tracker.
+/// When the prefetch segment after a truncated one could be read, vbt passed it on and dropped the
+/// rest of the truncated one, up to 2 s of video.
 #[test]
 fn test_live_feeds_broadcast_segments_without_ads() {
     const LIVE: &str = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n\
         #EXT-X-DATERANGE:ID=\"a\",CLASS=\"twitch-stitched-ad\",DURATION=9.0,\
         START-DATE=\"2026-12-23T20:00:00.500Z\",END-DATE=\"2026-12-23T20:00:00.750Z\"\n\
-        #EXT-X-MAP:URI=\"header\"\n\
         #EXT-X-PROGRAM-DATE-TIME:2026-12-23T20:00:00Z\n\
         #EXTINF:0.250,live\n1\n#EXTINF:0.250,live\n2\n#EXTINF:0.250,\n3\n#EXTINF:0.250,live\n4\n";
-    const LARGE: &str = "#EXTM3U\n#EXTINF:6.006,live\nlarge\n";
-    const SMALL: &str = "#EXTINF:8.008,live\nsmall\n#EXT-X-ENDLIST\n";
-    // In groups of 2.002 s, every picture a reference.
-    const GROUP: u8 = 18;
-    const PICTURES: u8 = 7 * GROUP;
-    // From here on, in the segment of small pictures, the parameter set lets stills be made, and
-    // the keyframes are over 64 KB.
-    const STILLS: u8 = 3 * GROUP;
-    let [mut large, mut small] = [Vec::new(), Vec::new()];
-    for at in 0..PICTURES {
-        let clip = if at < STILLS { &mut large } else { &mut small };
-        let unit = if at % GROUP == 0 { 0x65 } else { 0x41 };
-        let long = unit == 0x65 && at >= STILLS;
-        let time = 900_000 + 10_010 * u32::from(at);
-        let mut data = vec![0, 0, 0, 1, 9, 0xf0];
-        if unit == 0x65 {
-            if at < STILLS {
-                data.extend([&SET[..8], &self::LARGE, &SET[9..]].concat());
-            } else {
-                data.extend(SET);
-            }
-        }
-        data.extend([0, 0, 1, unit, at, at]);
-        clip.extend(transport_packet(time, time, &data));
-        if long {
-            let mut rest = [0xff; 188];
-            rest[..4].copy_from_slice(&[0x47, 0x01, 0x01, 0x10]);
-            clip.extend(rest.repeat(360));
-        }
-    }
     let _guard = ENV_LOCK.lock().unwrap();
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     let (retry_tx, retry_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let live = format!("{LIVE}#EXT-X-TWITCH-PREFETCH:5p\n#EXT-X-TWITCH-PREFETCH:missing\n");
+        let live = |second: &str| {
+            format!("{LIVE}#EXT-X-TWITCH-PREFETCH:5p\n#EXT-X-TWITCH-PREFETCH:{second}\n")
+        };
         let ended = format!("{LIVE}#EXTINF:0.250,live\n5\n#EXTINF:0.250,live\n6\n#EXT-X-ENDLIST\n");
-        let mut playlists = [Some(live.clone()), None, Some(ended.clone())]
+        let mut playlists = [Some(live("missing")), None, Some(ended.clone())]
             .into_iter()
             .chain(
-                [Some(live.clone()), Some(live), Some(ended)]
+                [Some(live("6")), Some(live("6")), Some(ended)]
                     .into_iter()
                     .cycle(),
             );
@@ -305,7 +236,7 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         let media_renditions = format!(
             "#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"g720\",NAME=\"720p60 (source)\"\n\
             #EXT-X-STREAM-INF:CODECS=\"avc1,mp4a\",VIDEO=\"g720\"\n\
-            http://{address}/map-change.m3u8\n"
+            http://{address}/last.m3u8\n"
         );
         for client in server.incoming() {
             let mut client = client.unwrap();
@@ -366,17 +297,19 @@ fn test_live_feeds_broadcast_segments_without_ads() {
                     #EXTINF:0.250,live\nlast\n#EXTINF:0.250,live\nwrapped\n#EXT-X-ENDLIST\n"
                         .into(),
                 ),
-                "/map-change.m3u8" => (
+                "/last.m3u8" => (
                     "200 OK",
-                    "#EXTM3U\n#EXT-X-MAP:URI=\"header\"\n#EXTINF:0.250,live\n1\n\
-                    #EXT-X-MAP:URI=\"header2\"\n#EXTINF:0.250,live\n2\n#EXT-X-ENDLIST\n"
+                    "#EXTM3U\n#EXTINF:0.250,live\n1\n#EXT-X-ENDLIST\n".into(),
+                ),
+                "/small.m3u8" => (
+                    "200 OK",
+                    "#EXTM3U\n#EXTINF:2.200,live\nbars-720\n\
+                    #EXT-X-TWITCH-PREFETCH:missing\n#EXT-X-ENDLIST\n"
                         .into(),
                 ),
-                "/large.m3u8" => ("200 OK", format!("{LARGE}#EXT-X-ENDLIST\n").into()),
-                "/small.m3u8" => ("200 OK", SMALL.into()),
-                "/low-latency.m3u8" => (
+                "/large.m3u8" => (
                     "200 OK",
-                    format!("{LARGE}{SMALL}#EXT-X-TWITCH-PREFETCH:missing\n").into(),
+                    "#EXTM3U\n#EXTINF:2.200,live\nbars-1080\n#EXT-X-ENDLIST\n".into(),
                 ),
                 "/5p" => {
                     client
@@ -387,8 +320,8 @@ fn test_live_feeds_broadcast_segments_without_ads() {
                     continue;
                 }
                 "/5" => ("200 OK", b"/5p".to_vec()),
-                "/large" => ("200 OK", large.clone()),
-                "/small" => ("200 OK", small.clone()),
+                "/bars-720" => ("200 OK", include_bytes!("bars-720.ts").to_vec()),
+                "/bars-1080" => ("200 OK", include_bytes!("bars-1080.ts").to_vec()),
                 "/missing" => ("404 Not Found", Vec::new()),
                 segment => ("200 OK", segment.into()),
             };
@@ -403,99 +336,76 @@ fn test_live_feeds_broadcast_segments_without_ads() {
     });
     let dir = std::env::temp_dir().join(format!("vbt-hls-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let fed = dir.join("fed");
-    // The rows that vbt reads of one black frame, then the input. Without `exec` the shell
-    // holds the frame pipe open until the input ends.
-    program(
-        &dir,
-        "ffmpeg",
-        &format!(
-            "/usr/bin/head -c 1198080 /dev/zero\n/bin/cat > {}",
-            fed.display()
-        ),
-    );
     let original = std::env::var_os("PATH");
     // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::set_var("PATH", &dir);
         std::env::set_var(API_VARIABLE, format!("http://{address}"));
     }
-    let mut tracker = Tracker::new(
-        Templates::load_embedded().unwrap(),
-        None,
-        Box::new(vbt::riot::LiveRiot::default()),
-        None,
-        None,
-    );
-    let loads = Cell::new(0);
+    let runtime = runtime();
     let mut runs = Vec::new();
     const PAGE: &str = "https://www.twitch.tv/channel";
     const SOURCE_PAGE: &str = "https://www.twitch.tv/source";
     const MEDIA_PAGE: &str = "https://www.twitch.tv/media";
     const OFFLINE_PAGE: &str = "https://www.twitch.tv/offline";
     const OTHER_PAGE: &str = "https://example.invalid/live";
-    // The frames show the pictures 4 and 13 of a group, or 0 and 9. Two more push out each, or
-    // two stills, and three stills a keyframe of over 64 KB.
-    for (page, resolved, expected, passed) in [
-        (PAGE, None, b"/header/2/4/5p/6".as_slice(), None),
-        (PAGE, Some("live"), b"/header/2/4/5p/6".as_slice(), None),
-        (SOURCE_PAGE, None, b"/last".as_slice(), None),
-        (MEDIA_PAGE, None, b"/header/1".as_slice(), None),
-        (
-            OTHER_PAGE,
-            Some("live"),
-            b"/header/2/4/5p/6".as_slice(),
-            None,
-        ),
-        (OFFLINE_PAGE, None, b"".as_slice(), None),
-        (
-            OTHER_PAGE,
-            Some("small"),
-            b"".as_slice(),
-            Some((STILLS..PICTURES, 16, 16)),
-        ),
-        (
-            OTHER_PAGE,
-            Some("large"),
-            b"".as_slice(),
-            Some((0..STILLS, 12, 0)),
-        ),
-        (
-            OTHER_PAGE,
-            Some("low-latency"),
-            b"".as_slice(),
-            Some((0..PICTURES, 12, 20)),
-        ),
+    const WHOLE: &str = "/2/4/5p/6";
+    for (page, resolved, expected, low_latency) in [
+        (PAGE, None, WHOLE, true),
+        (PAGE, Some("live"), WHOLE, true),
+        (SOURCE_PAGE, None, "/last", false),
+        (MEDIA_PAGE, None, "/1", false),
+        (OTHER_PAGE, Some("live"), WHOLE, true),
+        (OFFLINE_PAGE, None, "", false),
     ] {
-        std::fs::write(&fed, b"").unwrap();
         if let Some(name) = resolved {
             let answer = format!(r#"{{"type":"hls","url":"http://{address}/{name}.m3u8"}}"#);
             program(&dir, "streamlink", &format!("echo '{answer}'"));
         } else {
             let _ = std::fs::remove_file(dir.join("streamlink"));
         }
-        let riot = CancellingLive {
-            checks: Arc::new(AtomicUsize::new(0)),
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
+        let (output, mut chunks) = tokio::sync::mpsc::channel(64);
+        let feeder = runtime.spawn(vbt::hls::feed(page, output));
+        let mut read = Vec::new();
+        while let Some(chunk) = chunks.blocking_recv() {
+            assert!(chunk.anchor_large);
+            assert_eq!(chunk.low_latency, low_latency);
+            read.extend(chunk.bytes);
+        }
+        let _ = runtime.block_on(feeder).unwrap();
+        runs.push((String::from_utf8(read).unwrap(), expected));
+    }
+    let mut lives = Vec::new();
+    for name in ["small", "large"] {
+        let answer = format!(r#"{{"type":"hls","url":"http://{address}/{name}.m3u8"}}"#);
+        program(&dir, "streamlink", &format!("echo '{answer}'"));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let mut tracker = Tracker::new(
+            Templates::load_embedded().unwrap(),
+            None,
+            Box::new(Live(frames.clone())),
+            None,
+            None,
+        );
+        let loads = Cell::new(0);
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut kinds = Vec::new();
+        let mut lines = Vec::new();
         stream::live(
-            runtime().handle(),
+            runtime.handle(),
             &cancel,
             &mut tracker,
             &|_| {
                 loads.set(loads.get() + 1);
                 Ok(())
             },
-            &riot,
-            &[page.to_string()],
-            &mut |kind, _, _| {
-                kinds.push(kind.to_string());
+            &Live(Arc::default()),
+            &[OTHER_PAGE.to_string()],
+            &mut |kind, url, _| {
+                lines.push((kind.to_string(), url.to_string()));
                 cancel.store(kind == "stream_failed", Ordering::SeqCst);
             },
         );
-        runs.push((std::fs::read(&fed).unwrap(), kinds, expected, passed));
+        lives.push((loads.get(), frames.load(Ordering::SeqCst) > 0, lines));
     }
     // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
@@ -511,30 +421,54 @@ fn test_live_feeds_broadcast_segments_without_ads() {
         retry_gap >= Duration::from_millis(200),
         "playlist 500 retried after {retry_gap:?}, expected RETRY backoff"
     );
-    assert_eq!(loads.get(), 9, "a stream was read without the readers");
-    for (read, kinds, expected, passed) in runs {
-        if let Some((sent, passed, stills)) = passed {
-            let pictures: Vec<u8> = read
-                .windows(6)
-                .filter(|w| w[..3] == [0, 0, 1] && [0x65, 0x41].contains(&w[3]) && w[4] == w[5])
-                .map(|w| w[4])
-                .collect();
-            // The end of the stream passes on the rest.
-            let needed = |at: &u8| {
-                let passed = if *at < STILLS { passed } else { passed - 2 };
-                at % GROUP < passed || *at >= sent.end - GROUP
-            };
-            let wanted: Vec<u8> = sent.clone().filter(needed).collect();
-            assert_eq!(pictures, wanted);
-            assert_eq!(
-                read.windows(4).filter(|w| *w == [0, 0, 1, 9]).count() - pictures.len(),
-                stills
-            );
-        } else {
-            assert_eq!(read, expected);
-        }
-        // The stream ended while the match was still live.
-        assert_eq!(kinds, ["stream_connect", "stream_failed"]);
+    for (read, expected) in runs {
+        assert_eq!(read, expected);
+    }
+    for live in lives {
+        // Anchored, each has one frame more. Without readers every frame asks for them. The stream
+        // ended while the match was still live.
+        let lines =
+            ["stream_connect", "stream_failed"].map(|kind| (kind.into(), OTHER_PAGE.into()));
+        assert_eq!(live, (3, true, lines.to_vec()));
+    }
+}
+
+/// The rows that the readers look at must be, bit for bit, those that ffmpeg 6.1.1 and 7.0.2 made of
+/// the same pictures with `scale=1280:720:flags=fast_bilinear,format=rgb24`, which the templates and
+/// the digit classifier were tuned on. The 720p clip shows the pictures that `fps=1:start_time=0`
+/// picks. The 1080p clip is anchored and shows those at 0 and 1 s. Update the sums only with a
+/// comparison of whole broadcasts.
+///
+/// ffmpeg 6.1.1 drew the clips, the larger one with `s=1920x1080`:
+/// `ffmpeg -f lavfi -i smptehdbars=s=1280x720:r=5:d=2.2,rotate=t/9:c=teal -threads 1 -c:v libx264
+/// -preset slow -crf 38 -pix_fmt yuv420p -pat_period 20 -sdt_period 20 bars-720.ts`
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_rows_are_those_of_the_ffmpeg_program() {
+    const ROW: usize = 3 * vbt::tracker::FRAME_WIDTH;
+    for (clip, sums) in [
+        (
+            "tests/bars-720.ts",
+            [0x9b22_3539_064a_ff1f, 0x192d_f46e_0243_8fd8],
+        ),
+        (
+            "tests/bars-1080.ts",
+            [0xf367_a4f0_f5b5_d36e, 0xafa9_17d0_8657_476f],
+        ),
+    ] {
+        let mut got = Vec::new();
+        stream::play(clip, |frame| {
+            let sum = stream::ROWS
+                .into_iter()
+                .flat_map(|rows| &frame.pix[rows.start * ROW..rows.end * ROW])
+                .fold(1_u64, |sum, byte| {
+                    sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+                });
+            got.push(sum);
+            got.len() < sums.len()
+        })
+        .unwrap();
+        assert_eq!(got, sums, "{clip}");
     }
 }
 
@@ -542,26 +476,27 @@ fn test_live_feeds_broadcast_segments_without_ads() {
 /// gated them out before the `Targets` filter was ever consulted.
 #[test]
 fn test_verbose_logs_debug_lines() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = std::env::temp_dir().join(format!("vbt-verbose-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // The 312 rows that vbt reads of each of six black RGB24 frames; the scheduled
-    // observation logs `frame` at DEBUG on every fifth second.
-    let ffmpeg = dir.join("ffmpeg");
-    std::fs::write(
-        &ffmpeg,
-        "#!/bin/sh\nexec /usr/bin/head -c 7188480 /dev/zero\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
-
+    // Anything but a `.ts` file is read through ffmpeg.
+    program(
+        &dir,
+        "ffmpeg",
+        concat!(
+            "exec /bin/cat '",
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/bars-720.ts'"
+        ),
+    );
     let token = dir.join("should-not-exist-token");
+    // A replay that decoded no picture ended without an error.
+    std::fs::write(dir.join("empty.ts"), "").unwrap();
+    assert!(stream::play(&dir.join("empty.ts").display().to_string(), |_| true).is_err());
     let run = |verbose: bool| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vbt"));
         command
             .arg("--file")
-            .arg("unused")
+            .arg("clip.mp4")
             .current_dir(&dir)
             .env("PATH", &dir)
             .env("BACKEND_SOCKET", dir.join("unused.sock"))
@@ -598,40 +533,10 @@ fn test_verbose_logs_debug_lines() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 
-    // The decode's `select` filter must pass on the exact strips in `stream::ROWS`, and every
-    // 720p reader crop box must lie inside those strips so nothing reads as black.
+    // Every 720p reader crop box must lie inside the rows that are made, so nothing reads as black.
     use vbt::tracker::{FRAME_HEIGHT, FRAME_WIDTH};
     use vbt_vision::frame::Frame;
     use vbt_vision::regions;
-
-    let mut selected = Vec::new();
-    for term in stream::DECODE_VF
-        .split("select='")
-        .nth(1)
-        .unwrap()
-        .split('\'')
-        .next()
-        .unwrap()
-        .replace("STRIPS", &stream::STRIPS.to_string())
-        .split('+')
-    {
-        let nums: Vec<usize> = term
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.parse().unwrap())
-            .collect();
-        let (start, end) = if term.starts_with("lt(") {
-            (0, nums[1])
-        } else if term.starts_with("between(") {
-            (nums[1], nums[2] + 1)
-        } else if term.starts_with("gte(") {
-            (nums[1], stream::STRIPS)
-        } else {
-            panic!("unexpected select term: {term}");
-        };
-        selected.push(start * stream::STRIP..end * stream::STRIP);
-    }
-    assert_eq!(selected.as_slice(), &stream::ROWS);
 
     let frame = Frame::from_rgb(
         FRAME_WIDTH,
@@ -702,384 +607,66 @@ fn test_verbose_logs_debug_lines() {
     }
 }
 
-/// One picture's PES packet in one transport packet.
-fn transport_packet(pts: u32, dts: u32, data: &[u8]) -> Vec<u8> {
-    let ticks = |kind: u8, ticks: u32| {
-        [
-            kind << 4 | (ticks >> 29) as u8 & 0x0e | 1,
-            (ticks >> 22) as u8,
-            (ticks >> 14) as u8 | 1,
-            (ticks >> 7) as u8,
-            (ticks << 1) as u8 | 1,
-        ]
-    };
-    let mut pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0xc0, 10];
-    pes.extend(ticks(3, pts));
-    pes.extend(ticks(1, dts));
-    pes.extend_from_slice(data);
-    let mut packet = vec![0x47, 0x41, 0x01, 0x30, 183 - pes.len() as u8, 0];
-    packet.resize(188 - pes.len(), 0xff);
-    packet.extend(pes);
-    packet
-}
-
-/// The part of `SET` that says how large the pictures are, for 1080p.
-const LARGE: [u8; 4] = [0x01, 0xe0, 0x08, 0x92];
-/// High-profile 720p parameter set with a scaling matrix, 9 pictures a second.
-const HIGH_SCALING: [u8; 25] = [
-    0, 0, 1, 0x67, 100, 0, 31, 0xad, 0x84, 0x40, 0x74, 0x02, 0x80, 0x2d, 0xd0, 0x80, 0, 0, 3, 0,
-    0x80, 0, 0, 9, 0x40,
-];
-/// High-profile 720p interlaced parameter set (`frame_mbs_only_flag = 0`), 9 pictures a second.
-const INTERLACED: [u8; 23] = [
-    0, 0, 1, 0x67, 100, 0, 31, 0xac, 0xe8, 0x05, 0x00, 0x5a, 0x50, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 9,
-    0x40,
-];
-
-/// Runs `vbt --file` against a mock ffmpeg that captures the thinned bytes, returning the
-/// captured bytes and whether the replay waited at least a second.
-fn run_thin_replay(clip: &[u8]) -> (Vec<u8>, bool) {
-    let dir = std::env::temp_dir().join(format!(
-        "vbt-thin-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("clip.ts"), clip).unwrap();
-    program(&dir, "ffmpeg", ": > begun\nexec /bin/cat > fed");
-    let status = std::process::Command::new(env!("CARGO_BIN_EXE_vbt"))
-        .args(["--file", "clip.ts"])
-        .current_dir(&dir)
-        .env("PATH", &dir)
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    let fed = std::fs::read(dir.join("fed")).unwrap();
-    let [begun, ended] =
-        ["begun", "fed"].map(|name| dir.join(name).metadata().unwrap().modified().unwrap());
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert!(status.success());
-    (
-        fed,
-        ended.duration_since(begun).unwrap() >= Duration::from_secs(1),
-    )
-}
-
-/// Reads the 33-bit PES timestamps (PTS, DTS) from every video PES header in `ts`.
-fn pes_timestamps(ts: &[u8]) -> Vec<(u64, u64)> {
-    let ticks = |b: &[u8]| {
-        (u64::from(b[0] >> 1 & 7) << 30)
-            | (u64::from(b[1]) << 22)
-            | (u64::from(b[2] >> 1) << 15)
-            | (u64::from(b[3]) << 7)
-            | u64::from(b[4] >> 1)
-    };
-    let mut out = Vec::new();
-    for pkt in ts.as_chunks::<188>().0 {
-        if pkt[0] != 0x47 || pkt[1] & 0x40 == 0 || pkt[3] & 0x10 == 0 {
-            continue;
-        }
-        let adapt = if pkt[3] & 0x20 != 0 {
-            1 + usize::from(pkt[4])
-        } else {
-            0
-        };
-        let Some(pl) = pkt.get(4 + adapt..) else {
-            continue;
-        };
-        if pl.len() >= 19 && pl[..3] == [0, 0, 1] && (0xe0..=0xef).contains(&pl[3]) {
-            out.push((ticks(&pl[9..14]), ticks(&pl[14..19])));
-        }
-    }
-    out
-}
-
-/// Replays a clip of two groups and a keyframe of 1080p, and returns the number of stills that
-/// ffmpeg gets, the pictures by their order of showing, and whether it had to wait a second for
-/// some. It gives no frames. `sps` is the parameter set of the first two groups.
-fn replay_thinned(sps: &[u8]) -> (usize, Vec<u8>, bool) {
-    const GROUP: u8 = 20;
-    // 9 pictures per second.
-    const STEP: u32 = 10_000;
-    const HOLE: u8 = 19;
-    // The timestamps jump every eighth picture.
-    const JUMP: u32 = 20 * 90_000;
-    let mut clip = Vec::new();
-    let mut tail = Vec::new();
-    for at in 0..=2 * GROUP {
-        // I0 P2 b1 P4 b3 ... P18 b17 P19
-        let (shown, unit) = match at % GROUP {
-            0 => (at, 0x65),
-            19 => (at, 0x41),
-            i if i % 2 == 1 => (at + 1, 0x41),
-            _ => (at - 1, 0x01),
-        };
-        let mut data = std::mem::replace(&mut tail, vec![shown; 2]);
-        data.extend([0, 0, 0, 1, 9, 0xf0]);
-        if at % GROUP == 0 {
-            if at < 2 * GROUP {
-                data.extend(sps);
-            } else {
-                data.extend([&SET[..8], &LARGE, &SET[9..]].concat());
-            }
-        }
-        data.extend([0, 0, 1, unit, shown, shown]);
-        let start = 900_000 + JUMP * u32::from(at / 8);
-        let dts = start + STEP * u32::from(at);
-        let pts = if at == GROUP {
-            dts - 1
-        } else if at == 2 * GROUP {
-            dts + 90_000
-        } else {
-            start + STEP * (u32::from(shown) + 1)
-        };
-        let packet = transport_packet(pts, dts, &data);
-        clip.extend_from_slice(if shown == HOLE {
-            &packet[10..]
-        } else {
-            &packet
-        });
-        // 8 KB more, so that the clip is not read as a whole.
-        for _ in 0..44 {
-            clip.extend([0x47, 0x01, 0x01, 0x10]);
-            clip.extend([shown; 184]);
-        }
-    }
-    clip.extend(transport_packet(0, 0, &tail));
-
-    let (fed, waited) = run_thin_replay(&clip);
-    let pictures: Vec<u8> = fed
-        .windows(8)
-        .filter(|w| w[..3] == [0, 0, 1] && w[4..] == [w[4]; 4])
-        .map(|w| w[4])
-        .collect();
-    (
-        fed.windows(4).filter(|w| *w == [0, 0, 1, 9]).count() - pictures.len(),
-        pictures,
-        waited,
-    )
-}
-
-/// ffmpeg must get every picture a frame of the full decode is made from, whole: the picks
-/// (here 4, 13, 22 and 31), one of them a non-reference picture (13), and the references
-/// before them. Stills must follow each pick, or ffmpeg would hold it back. A PES packet starts
-/// with the end of the picture before, and bytes are missing from one, after which the frames
-/// must go on. So must they when the timestamps jump, as where ads were skipped, by the picture
-/// length that the stream declares, and when a keyframe has a PTS before its DTS. The stills
-/// after 39 must be those of its own parameter set, although the keyframe that lets go of it
-/// brings one for larger pictures: with the new set, ffmpeg made a grey frame. A stream too
-/// large for stills must have the first keyframe picked and the pictures whole seconds after it
-/// (0, 9, 18, 27 and 36), and drop an un-delimited keyframe at EOF so a mid-IDR cut does not
-/// emit a damaged pick: with the other picks, vbt and ffmpeg took 52.7 % of the CPU time for a
-/// 1080p60 recording that they took before streams were thinned. ffmpeg must also not get the
-/// pictures of further frames before vbt has a frame: it decoded ahead, so that the replay peaked
-/// at 55 to 58 MB, above half of the memory from before. High-profile 720p streams with SPS
-/// scaling matrices must still get stills, and interlaced 720p streams must stay unanchored
-/// without stills. Negative timestamps must clamp instead of wrapping into 33-bit PES ticks, and
-/// streams with >64 KB audio lead, split PES headers or error-flagged TS packets must still thin.
-#[test]
-fn test_replay_thins_to_the_pictures_the_frames_need() {
-    let small_expected = vec![
-        0, 2, 4, 6, 8, 10, 12, 14, 13, 20, 22, 24, 26, 28, 30, 32, 31, 34, 36, 38, 39, 40,
-    ];
-    // Four stills each after 4, 22 and 39, and three after 13 and 31, which follow 14 and 32.
-    assert_eq!(replay_thinned(&SET), (18, small_expected.clone(), false));
-    assert_eq!(
-        replay_thinned(&HIGH_SCALING),
-        (18, small_expected, false),
-        "High-profile 720p with SPS scaling matrix must still make stills"
-    );
-    assert_eq!(
-        replay_thinned(&INTERLACED),
-        (
-            0,
-            vec![
-                0, 2, 4, 6, 8, 10, 12, 14, 13, 16, 18, 20, 22, 24, 26, 28, 30, 32, 31, 34, 36, 38,
-                39, 40,
-            ],
-            false
-        ),
-        "interlaced 720p must make no stills and stay unanchored without waiting"
-    );
-    assert_eq!(
-        replay_thinned(&[&SET[..8], &LARGE, &SET[9..]].concat()),
-        (
-            0,
-            vec![
-                0, 2, 4, 6, 8, 10, 9, 12, 14, 16, 18, 20, 22, 24, 26, 28, 27, 30, 32, 34, 36, 38,
-                39,
-            ],
-            true
-        ),
-        "1080p must anchor, pace, and drop an un-delimited EOF keyframe"
-    );
-
-    // Negative output timestamps (PTS = DTS - 2s and repeated -50ms DTS steps at t = 10h) must
-    // clamp to 0 instead of wrapping into 33-bit ticks (~26.5h).
-    let mut neg_clip = Vec::new();
-    let ten_hours: u32 = 10 * 3600 * 90_000;
-    for i in 0u32..42 {
-        let dts = ten_hours - i * 4_500;
-        let pts = if i == 1 { dts - 2 * 90_000 } else { dts };
-        let mut data = vec![0, 0, 0, 1, 9, 0xf0];
-        if i == 0 {
-            data.extend(SET);
-        }
-        data.extend([0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, i as u8, i as u8]);
-        neg_clip.extend(transport_packet(pts, dts, &data));
-    }
-    let (fed, _) = run_thin_replay(&neg_clip);
-    let stamps = pes_timestamps(&fed);
-    assert_ne!(stamps.len(), 0);
-    for (pts, dts) in stamps {
-        assert!(
-            pts < 10 * 90_000 && dts < 10 * 90_000,
-            "wrapped timestamp: pts={pts} dts={dts}"
-        );
-    }
-
-    // >64 KB audio lead + split 12B/7B PES header + TEI/adaptation-only noise must still thin
-    // and emit every picture cleanly.
-    let mut split_clip = Vec::new();
-    // 100 KB of audio packets before the first video PES.
-    let mut audio = [0xffu8; 188];
-    audio[..4].copy_from_slice(&[0x47, 0x41, 0x02, 0x10]);
-    audio[4..13].copy_from_slice(&[0, 0, 1, 0xc0, 0, 0, 0x80, 0x80, 5]);
-    for _ in 0..560 {
-        split_clip.extend_from_slice(&audio);
-    }
-    for i in 0u8..4 {
-        let time = 900_000 + u32::from(i) * 3_000;
-        let ticks = |kind: u8, t: u32| {
-            [
-                kind << 4 | (t >> 29) as u8 & 0x0e | 1,
-                (t >> 22) as u8,
-                (t >> 14) as u8 | 1,
-                (t >> 7) as u8,
-                (t << 1) as u8 | 1,
-            ]
-        };
-        let mut pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0xc0, 10];
-        pes.extend(ticks(3, time));
-        pes.extend(ticks(1, time));
-        // Packet 1 (PUSI=1): first 12 bytes of the 19-byte PES header.
-        let mut p1 = vec![0x47, 0x41, 0x01, 0x30, 183 - 12, 0];
-        p1.resize(188 - 12, 0xff);
-        p1.extend_from_slice(&pes[..12]);
-        split_clip.extend(p1);
-        // Corrupt (TEI=1) and adaptation-only (0x20) packets on the video PID must be ignored.
-        let mut tei = [0u8; 188];
-        tei[..4].copy_from_slice(&[0x47, 0xc1, 0x01, 0x10]);
-        split_clip.extend(tei);
-        let mut adapt_only = [0xffu8; 188];
-        adapt_only[..5].copy_from_slice(&[0x47, 0x01, 0x01, 0x20, 183]);
-        split_clip.extend(adapt_only);
-        // Packet 2 (PUSI=0): remaining 7 bytes of PES header + leading garbage + AUD + slice.
-        let mut rest = pes[12..].to_vec();
-        rest.extend([0xaa; 8]);
-        rest.extend([0, 0, 0, 1, 9, 0xf0]);
-        if i == 0 {
-            rest.extend(SET);
-        }
-        rest.extend([0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, i, i]);
-        let mut p2 = vec![0x47, 0x01, 0x01, 0x30, 183 - rest.len() as u8, 0];
-        p2.resize(188 - rest.len(), 0xff);
-        p2.extend(rest);
-        split_clip.extend(p2);
-    }
-    let (fed, _) = run_thin_replay(&split_clip);
-    // Audio packets were stripped (thinned to PAT + PMT + PID 0x100) and all 4 pictures decoded.
-    assert!(
-        fed.len() < 4096,
-        "expected thinned output, got {} bytes",
-        fed.len()
-    );
-    let got: Vec<u8> = fed
-        .windows(6)
-        .filter(|w| w[..3] == [0, 0, 1] && [0x65, 0x41].contains(&w[3]) && w[4] == w[5])
-        .map(|w| w[4])
-        .collect();
-    assert_eq!(got, vec![0, 1, 2, 3]);
-}
-
-/// Children that never write must still be killed and reaped promptly on cancellation (the
-/// SIGTERM handler sets this same flag): the decoder, and the streamlink that resolves a page
-/// vbt cannot. Linux only: it checks `/proc` for them.
+/// The streamlink that resolves a page vbt cannot must still be killed and reaped promptly on
+/// cancellation (the SIGTERM handler sets this same flag), though it never writes. Linux only: it
+/// checks `/proc` for it.
 #[cfg(target_os = "linux")]
 #[test]
-fn test_cancel_reaps_blocked_children() {
+fn test_cancel_reaps_a_blocked_streamlink() {
     let _guard = ENV_LOCK.lock().unwrap();
     let dir = std::env::temp_dir().join(format!("vbt-blocked-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let pid_file = dir.join("pids");
-    for name in ["ffmpeg", "streamlink"] {
-        program(
-            &dir,
-            name,
-            &format!("echo $$ >> {}\nexec /bin/sleep 10", pid_file.display()),
-        );
-    }
+    let pid_file = dir.join("pid");
+    program(
+        &dir,
+        "streamlink",
+        &format!("echo $$ > {}\nexec /bin/sleep 10", pid_file.display()),
+    );
     let original = std::env::var_os("PATH");
     // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         std::env::set_var("PATH", &dir);
     }
-    for (live, children) in [(false, 1), (true, 2)] {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        let worker = std::thread::spawn(move || {
-            let mut tracker = Tracker::new(
-                Templates::load_embedded().unwrap(),
-                None,
-                Box::new(vbt::riot::LiveRiot::default()),
-                None,
-                None,
-            );
-            if live {
-                let riot = CancellingLive {
-                    checks: Arc::new(AtomicUsize::new(0)),
-                    cancel: Arc::new(AtomicBool::new(false)),
-                };
-                stream::live(
-                    runtime().handle(),
-                    &flag,
-                    &mut tracker,
-                    &|_| Ok(()),
-                    &riot,
-                    &["https://example.invalid/stream".to_string()],
-                    &mut |_, _, _| {},
-                );
-            } else {
-                stream::replay(&flag, &mut tracker, "unused").unwrap();
-            }
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let pids = loop {
-            let pids = std::fs::read_to_string(&pid_file).unwrap_or_default();
-            if pids.lines().count() == children {
-                break pids;
-            }
-            assert!(Instant::now() < deadline, "launched only {pids:?}");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let start = Instant::now();
-        cancel.store(true, Ordering::SeqCst);
-        worker.join().unwrap();
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "blocked read delayed cancellation"
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let worker = std::thread::spawn(move || {
+        let mut tracker = Tracker::new(
+            Templates::load_embedded().unwrap(),
+            None,
+            Box::new(vbt::riot::LiveRiot::default()),
+            None,
+            None,
         );
-        for pid in pids.lines() {
-            assert!(
-                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
-                "child was not reaped"
-            );
+        stream::live(
+            runtime().handle(),
+            &flag,
+            &mut tracker,
+            &|_| Ok(()),
+            &Live(Arc::default()),
+            &["https://example.invalid/stream".to_string()],
+            &mut |_, _, _| {},
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        if pid.ends_with('\n') {
+            break pid;
         }
-        std::fs::remove_file(&pid_file).unwrap();
-    }
+        assert!(Instant::now() < deadline, "streamlink was not launched");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let start = Instant::now();
+    cancel.store(true, Ordering::SeqCst);
+    worker.join().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "a blocked read delayed cancellation"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
+        "streamlink was not reaped"
+    );
     // SAFETY: only Rust code reads the environment here, and std locks its accesses.
     unsafe {
         match original {
