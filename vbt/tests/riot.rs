@@ -6,8 +6,13 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde_json::json;
+use tear_pbt::prelude::*;
 use vbt::riot::{API_KEY, LiveRiot, MatchDetails, Poller, RiotState};
 use vbt::tracker::Riot as RiotSource;
+
+/// The left team's code until Riot names the teams, as docs/ledger.md gives it.
+const LEFT: &str = "LEFT";
 
 const LIVE_BODY: &str = r#"{"data":{"schedule":{"events":[
     {"id":"event-1","type":"match","match":{"id":"264451"}}
@@ -387,6 +392,78 @@ async fn test_failed_poll_keeps_last_details() {
         !riot.live_now(),
         "null events kept the previous stream live"
     );
+}
+
+// Over any run of polls, the followed match is the first one listed and stays while it is listed.
+// Its teams are its own, or the placeholders until its details arrive. A list that cannot be read
+// changes nothing.
+#[tear_pbt::test(runs = 200)]
+fn test_polls_follow_only_a_listed_match() {
+    let answers = Arc::<Mutex<(String, Option<(u16, &str)>)>>::default();
+    let shared = answers.clone();
+    let base = start_server(
+        Arc::new(Recorded::default()),
+        Arc::new(move |path, query| {
+            let (live, failure) = shared.lock().unwrap().clone();
+            if path.ends_with("getLiveDetails") {
+                return (200, live);
+            }
+            if let Some((status, body)) = failure {
+                return (status, body.to_string());
+            }
+            let id = query.rsplit_once("id=").unwrap().1;
+            let details = json!({"data": {"event": {"match": {"teams": [{"code": id}]}}}});
+            (200, details.to_string())
+        }),
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let polls = gens::tuple((
+        gens::frequency([
+            (
+                5,
+                gens::vec(gens::constant_from(["A", "B", "C"]), 0..=2).map(Ok),
+            ),
+            (1, gens::constant_from(["", "<html>", "null"]).map(Err)),
+        ]),
+        gens::bool(),
+        gens::option(gens::constant_from([(500, "{}"), (200, "{\"data\":null}")])),
+    ));
+    property(gens::vec(polls, 1..=6), |_cx, polls| {
+        let state = Arc::new(Mutex::new(RiotState::default()));
+        let poller = test_poller(&base, &state);
+        let riot = LiveRiot::from_state(state);
+        for (live, show, failure) in polls {
+            let before = (riot.live_now(), riot.match_id(), riot.teams());
+            let body = live.clone().map_or_else(str::to_string, |ids| {
+                let show = show.then(|| json!({"id": "S", "type": "show", "match": null}));
+                let matches = ids.iter().map(|id| json!({"id": id, "type": "match"}));
+                let events: Vec<_> = show.into_iter().chain(matches).collect();
+                json!({"data": {"schedule": {"events": events}}}).to_string()
+            });
+            *answers.lock().unwrap() = (body, failure);
+            let result = runtime.block_on(poller.poll());
+            let Ok(ids) = live else {
+                prop_assert!(result.is_err());
+                prop_assert_eq!((riot.live_now(), riot.match_id(), riot.teams()), before);
+                continue;
+            };
+            prop_assert_eq!(riot.live_now(), !ids.is_empty());
+            let Some(first) = ids.first() else {
+                continue;
+            };
+            let kept = ids.contains(&before.1.as_str());
+            let followed = if kept { before.1.as_str() } else { *first };
+            prop_assert_eq!(riot.match_id(), followed);
+            let team = match failure {
+                None => followed,
+                Some(_) if kept => before.2[0].code.as_str(),
+                Some(_) => LEFT,
+            };
+            prop_assert_eq!(&riot.teams()[0].code, team);
+            prop_assert_eq!(riot.has_event(), team != LEFT);
+        }
+    })
+    .check();
 }
 
 // The background loop polls at once, not after the first interval, and a live match wakes the

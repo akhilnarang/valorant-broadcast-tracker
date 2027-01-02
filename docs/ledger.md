@@ -29,7 +29,7 @@ An audit key is also on every other line about a tracked map in a `--shadow` run
 | --- | --- | --- | --- |
 | `read_score` | object | `reject`, `score_held`, `score_corroborated`, `score_rollback`, `resync` | the score that was read, by team code |
 | `previous_score` | object | `resync` | the score that was replaced |
-| `exact` | bool | `map_end` | only when the broadcast never showed the final score. `true`: Riot confirmed the team at match point, and `score` includes the last round. `false`: `score` is the last one seen, and with `source` `next_map` the winner can be a guess, or `""`. A later `map_end` for the same map corrects it |
+| `exact` | bool | `map_end` | only when the broadcast never showed the final score. `true`: Riot confirmed the team at match point, and `score` includes the last round. `false`: `score` is the last one seen, because another round can be missing or the team at match point is not known to have won. A round can be missing when the plates went unread for 45 s or more of play before the `pending_end`, or before the next map's start when no end was pending. With `source` `next_map` the winner can be a guess, or `""`. A later `map_end` for the same map corrects it |
 | `pause` | string | `pause_start`, `pause_end` | `tech_pause`, `timeout` or `halftime` |
 | `pause_since` | int | `pause_start`, `pause_end` | the second of the first overlay frame |
 | `reason` | string | `pause_start`, `pause_end` | the overlay's reason, when a template reads one |

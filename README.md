@@ -13,9 +13,9 @@ tag crops the tracker learns while it runs.
 ## How it works
 
 ```text
-Twitch HLS ─► vbt: read, thin ─► ffmpeg: 1 fps 1280x720 RGB ─► vbt: track ─► val-esports-backend
-                                                                    ▲        (Unix socket)
-                                              Riot esports API (teams, sides, map results)
+Twitch HLS ─► read ─► thin ─► decode: 1 fps 1280x720 RGB ─► track ─► val-esports-backend
+                                                              ▲      (Unix socket)
+                                        Riot esports API (teams, sides, map results)
 ```
 
 Every frame, vbt reads both score plates by template matching, with a small digit
@@ -25,14 +25,15 @@ teams and sides; the on-screen team tags only check that the video is this match
 strip. Tech pauses, timeouts and half-time are read from their overlays. When vbt cannot
 trust what it sees it publishes `status: error`.
 
-vbt finds and reads the Twitch stream itself and hands ffmpeg only the pictures a 1 fps decode
-needs. streamlink steps in where that fails, and it finds the streams of other sites. The stream
-is only opened while Riot lists a live match. [docs/ledger.md](docs/ledger.md) describes the file that
-`--events-file` writes.
+vbt finds and reads the Twitch stream itself and decodes only the pictures that one frame per second
+needs, with FFmpeg's H.264 decoder, which is built in. streamlink steps in where that fails, and it
+finds the streams of other sites. The stream is only opened while Riot lists a live match.
+[docs/ledger.md](docs/ledger.md) describes the file that `--events-file` writes.
 
 ## Workspace
 
 ```text
+decode/      vbt-decode: FFmpeg's H.264 decoder and scaler, built from source and linked in
 vision/      vbt-vision: frames, regions, the exact resampler, plate classifier,
              map-strip anchor and pause recognizer, learned team tag crops
 scoreboard/  vbt-scoreboard: readers over the PP-OCRv6 recognition model for the
@@ -47,7 +48,7 @@ deploy/      example systemd unit and launch scripts
 ## Build and test
 
 Runs on Linux only. rustup installs the toolchain that `rust-toolchain.toml` pins. At runtime vbt
-needs `streamlink`, and `ffmpeg` 5.1 or newer.
+needs `streamlink`, and `ffmpeg` only to replay files whose names do not end in `.ts`.
 
 The test images and the scoreboard model are not in git. Fetch the images once before running the
 tests; the script needs `curl`, `zstd` and `sha256sum`:
@@ -55,6 +56,11 @@ tests; the script needs `curl`, `zstd` and `sha256sum`:
 ```sh
 scripts/fetch-testdata.sh                  # or pass it a local copy of the archive
 ```
+
+`decode/build.rs` downloads the source of FFmpeg with `curl` and builds its H.264 decoder and its
+scaler, once each for debug, release and clippy. That takes a minute or two each time and needs
+`xz`, `gcc`, `make` and, on x86_64, `nasm`. Set `VBT_FFMPEG_SOURCE` to the absolute path of a local
+copy to skip the download.
 
 `scoreboard/build.rs` downloads the model with `curl` on the first build. To skip the download, set
 `VBT_SCOREBOARD_MODEL` to the absolute path of a local copy, or build vbt with
@@ -112,9 +118,9 @@ target/release/vbt-probe --video clip.mp4 [--teams G2,TL]
 
 ## Deployment
 
-[deploy/](deploy/) has a systemd user unit and launch scripts that pin streamlink and
-ffmpeg. See [deploy/README.md](deploy/README.md) for the layout and the
-`VIDEO_TOKEN_FILE` contract with val-esports-backend.
+[deploy/](deploy/) has a systemd user unit and launch scripts that pin streamlink. See
+[deploy/README.md](deploy/README.md) for the layout and the `VIDEO_TOKEN_FILE` contract with
+val-esports-backend.
 
 ## Push contract
 
@@ -179,16 +185,19 @@ defines the body. `vbt/tests/push.rs` compares this example with a real one.
   HUD, a covered strip). Only a map whose 0-0 the tracker sees can take its name from the series
   map order instead.
 - Only one stream at a time, so one live match.
+- Only H.264 video can be read, live or from a file. A stream or a `.ts` file must be MPEG-TS with
+  access unit delimiters, which is what Twitch sends: anything else, such as fragmented MP4 segments,
+  is not read, and mostly fails with `not an H.264 transport stream`.
+- SIGINT and SIGTERM do not end a replay from a pipe while the pipe is silent.
 - A `.ts` recording with more than 512 KB of audio before its video (about 35 s at 96 kbit/s,
-  20 s at 160 kbit/s) gives no frames, and ffmpeg says `Output file does not contain any stream`. Copy
-  the video to an MP4 file first, with a full ffmpeg, as the build in
-  [deploy/README.md](deploy/README.md) cannot write MP4:
+  20 s at 160 kbit/s) fails with `not an H.264 transport stream`. Copy the video to an MP4 file first:
   `ffmpeg -analyzeduration 100M -probesize 100M -i clip.ts -map 0:v -c copy clip.mp4`.
 
 ## Licence
 
-The code is MIT licensed; see [LICENSE](LICENSE). The scoreboard model is Apache-2.0, and
-the broadcast frames and crops belong to Riot Games; see [NOTICE](NOTICE).
+The code is MIT licensed; see [LICENSE](LICENSE). The scoreboard model is Apache-2.0, the FFmpeg
+libraries in the binary are LGPL-2.1-or-later, and the broadcast frames and crops belong to Riot
+Games; see [NOTICE](NOTICE).
 
 vbt isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games
 or anyone officially involved in producing or managing Riot Games properties. Riot Games,

@@ -28,8 +28,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The image has the rest of what check.sh needs: git, python3, curl, zstd, a C compiler
-      # and rustup.
+      # The build of FFmpeg's decoder needs nasm. The image has the rest of what check.sh needs:
+      # git, python3, curl, zstd, xz, make, a C compiler and rustup.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm
+
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: 0.11.32

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use vbt::tracker::{
     Event, MapOrder, MapRun, Pause, Published, Publisher, PushError, Riot, Score, ScoreMap, Sides,
@@ -349,6 +350,12 @@ impl FakePublisher {
     pub fn set_enabled(&self, enabled: bool) {
         self.get().enabled = enabled;
     }
+
+    /// The bodies with the seconds they were written on.
+    pub fn published(&self) -> Vec<(i64, Published)> {
+        let state = self.get();
+        std::iter::zip(state.seconds.clone(), state.scores.clone()).collect()
+    }
 }
 
 impl Publisher for FakePublisher {
@@ -421,6 +428,8 @@ impl vbt::tracker::Recognizer for StubRecognizer {
 #[derive(Debug, Clone, Default)]
 pub struct FixedPairState {
     pub pair: Score,
+    /// Neither plate reads as a number.
+    pub unreadable: bool,
     pub call: usize,
     pub pause: PauseRead,
     pub on: bool,
@@ -448,6 +457,9 @@ impl FixedPairRecognizer {
 impl vbt::tracker::Recognizer for FixedPairRecognizer {
     fn score(&self, _crop: &Frame) -> Option<i32> {
         let mut state = self.get();
+        if state.unreadable {
+            return None;
+        }
         let call = state.call;
         state.call += 1;
         Some(if call.is_multiple_of(2) {
@@ -468,6 +480,19 @@ impl vbt::tracker::Recognizer for FixedPairRecognizer {
         }
         (state.pause.clone(), true)
     }
+}
+
+/// Gives the tracker a scripted recognizer and publisher, and a clock that follows the
+/// publisher's `current_second`.
+pub fn script(tracker: &mut Tracker) -> (FixedPairRecognizer, FakePublisher) {
+    let recognizer = FixedPairRecognizer::default();
+    tracker.recognizer = Some(Box::new(recognizer.clone()));
+    let publisher = FakePublisher::new(true);
+    tracker.publish = Some(Box::new(publisher.clone()));
+    let (clock, base) = (publisher.clone(), Instant::now());
+    tracker.now =
+        Box::new(move || base + Duration::from_secs(clock.get().current_second.unsigned_abs()));
+    (recognizer, publisher)
 }
 
 /// Reads nothing for two calls, then 13/11 alternating.

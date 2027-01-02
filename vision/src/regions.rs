@@ -15,7 +15,7 @@ pub const TIMER: Rect = Rect::new(895, 24, 1002, 64);
 /// The broadcast's left score plate.
 pub const SCORE_LEFT: Rect = Rect::new(784, 4, 858, 56);
 /// The broadcast's right score plate.
-pub const SCORE_RIGHT: Rect = Rect::new(1042, 2, 1118, 56);
+pub const SCORE_RIGHT: Rect = Rect::new(1042, 2, 1124, 56);
 /// The replay banner that marks a replay scene.
 pub const REPLAY_BANNER: Rect = Rect::new(1612, 996, 1852, 1044);
 

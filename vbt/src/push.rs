@@ -123,16 +123,19 @@ pub fn read_dotenv(path: &Path) -> BTreeMap<String, String> {
             continue;
         };
         let key = key.trim();
-        let mut value = value.trim();
-        let bytes = value.as_bytes();
-        if bytes.len() >= 2
-            && (bytes[0] == b'"' || bytes[0] == b'\'')
-            && bytes[bytes.len() - 1] == bytes[0]
-        {
-            value = &value[1..value.len() - 1];
-        } else if let Some(index) = value.find(" #") {
-            value = value[..index].trim();
-        }
+        let value = ['"', '\'']
+            .into_iter()
+            .find_map(|quote| {
+                let text = value.trim_start().strip_prefix(quote)?;
+                // The value ends at the first quote with nothing but a comment after it.
+                let (end, _) = text.match_indices(quote).find(|(end, _)| {
+                    let rest = text[end + 1..].trim_start();
+                    rest.is_empty() || rest.starts_with('#')
+                })?;
+                Some(&text[..end])
+            })
+            // The comment is cut before the trim, which takes the blank that marks it.
+            .unwrap_or_else(|| value.split(" #").next().unwrap_or(value).trim());
         values.insert(key.to_string(), value.to_string());
     }
     values

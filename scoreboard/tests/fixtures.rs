@@ -375,6 +375,25 @@ fn tags_read_teams_without_any_asset() {
     assert_eq!((left.code.as_str(), right.code.as_str()), ("NS", "VIT"));
 }
 
+/// On this darker frame the GE line reads only from a stretched crop. With the VIT plate covered
+/// it read as nothing, because its retry was padded to the width of the other line's.
+#[test]
+fn tags_read_a_line_whatever_the_other_shows() {
+    let reader = tags::Reader::new(2).expect("tag reader");
+    let mut frame = frame_from(&std::fs::read(frames_dir().join("ge-vit-abyss-4322.jpg")).unwrap());
+    for v in &mut frame.pix {
+        *v = (f64::from(*v) * 0.7).round() as u8;
+    }
+    let teams = ["GE", "VIT"];
+    let codes = |frame: &Frame| reader.read(frame, teams).map(|read| read.code);
+    assert_eq!(codes(&frame), teams);
+    let covered = frame.scale(tags::TAG_RIGHT).left as usize * 3;
+    for row in frame.pix.chunks_mut(frame.w * 3) {
+        row[covered..].fill(0);
+    }
+    assert_eq!(codes(&frame), ["GE", ""]);
+}
+
 /// T1 out-scores G2 on TL's plate by 14.6 nats, so the lexicon alone would name it; the
 /// free decode spells TL, so the side is refused rather than read as the closest code
 /// (no tolerance and no L-for-1 fold). The other plate still reads on its own.

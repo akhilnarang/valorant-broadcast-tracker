@@ -1,6 +1,6 @@
 //! A debug dump of what the readers see, as JSON lines: from a directory of raw
 //! 1280x720 RGB24 frames (`--rgb DIR`) or from a video decoded through the
-//! tracker's ffmpeg arguments (`--video PATH`).
+//! tracker's decode (`--video PATH`).
 //!
 //! With the `scoreboard` feature on, the `strip` field is the production read: the
 //! CTC lexicon read over the template reader, not the template read alone.
@@ -15,12 +15,11 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::mpsc::channel;
 
 use clap::Parser;
 use serde_json::json;
 
-use vbt::stream::{open_file, read_frame};
+use vbt::stream::play;
 use vbt_vision::frame::Frame;
 use vbt_vision::recognizer::Recognizer;
 use vbt_vision::templates::Templates;
@@ -32,7 +31,7 @@ struct Args {
     /// Directory of raw RGB24 `.rgb` frames with matching `.json` size files.
     #[arg(long)]
     rgb: Option<PathBuf>,
-    /// A video decoded through the same ffmpeg arguments as the tracker.
+    /// A video, decoded as for the tracker.
     #[arg(long)]
     video: Option<PathBuf>,
     /// Expected team codes, comma-separated; adds the `plates` block, the OCR's read of
@@ -91,34 +90,27 @@ fn run(args: &Args) -> Result<(), String> {
     let Some(video) = &args.video else {
         return Err("--rgb or --video is required".to_string());
     };
-    let (receipts, received) = channel();
-    let (mut decoder, mut frames) =
-        open_file(&video.display().to_string(), received).map_err(|e| format!("ffmpeg: {e}"))?;
     let name = video
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut second = 0i64;
-    let mut buf = Vec::new();
-    while let Ok(frame) = read_frame(&mut frames, buf) {
-        let _ = receipts.send(());
-        print_line(
+    let mut printed = Ok(());
+    play(&video.display().to_string(), |frame| {
+        printed = print_line(
             &name,
             second,
-            &frame,
+            frame,
             &templates,
             &*recognizer,
             tags.as_deref(),
             codes.as_deref(),
-        )?;
-        buf = frame.pix;
+        );
         second += 1;
-    }
-    let status = decoder.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("ffmpeg exited with {status}"));
-    }
-    Ok(())
+        printed.is_ok()
+    })
+    .map_err(|e| e.to_string())?;
+    printed
 }
 
 fn load_rgb(path: &std::path::Path) -> Result<Frame, String> {

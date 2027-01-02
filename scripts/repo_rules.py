@@ -37,6 +37,7 @@ REPOSITORIES = {
     "RapidAI/RapidOCR",
     "akhilnarang/val-esports-backend",
     "akhilnarang/valorant-broadcast-tracker",
+    "anomalyco/tear",
     "disintegration/imaging",
 }
 REPOSITORY = re.compile(r"github\.com[/:]([\w-]+/[\w-]+)")
@@ -54,7 +55,7 @@ BARE_HOST = re.compile(
 COMMENT = re.compile(r"(?<!:)//.*|(?:^|\s)#\s.*")
 HISTORY = re.compile(r"\b(?:ported from|port of|used to be)\b", re.IGNORECASE)
 REPO_PATH = re.compile(
-    r"(?<![\w./-])(?:assets|deploy|docs|scoreboard|scripts|testdata|vbt|vision)/[\w./-]+"
+    r"(?<![\w./-])(?:assets|decode|deploy|docs|scoreboard|scripts|testdata|vbt|vision)/[\w./-]+"
     r"\.(?:bin|json|md|py|rs|service|sh|toml)\b"
 )
 LINK = re.compile(r"\]\(([^)#:]+)(?:#[^)]*)?\)")
@@ -92,9 +93,10 @@ DIGEST = re.compile(r"\b[0-9a-f]{64}\b")
 ASSETS = "assets/recognizer/README.md"
 STRIPS = "assets/recognizer/strip_templates.json"
 PAUSES = "assets/recognizer/pause_templates.json"
-STREAM = "vbt/src/stream.rs"
 LEXICON = "scoreboard/src/strip.rs"
-FFMPEG = "deploy/build-ffmpeg.sh"
+# The only crate that calls C, so it goes without the first of ROOT_ATTRIBUTES, which forbids unsafe
+# code.
+DECODE = "decode/src/lib.rs"
 VISION = "vision/Cargo.toml"
 TOOLCHAIN = "rust-toolchain.toml"
 # Asset rows from before this table, whose broadcast or source nobody wrote down.
@@ -105,15 +107,17 @@ UNRECORDED = {
     "HALFTIME card",
     "TECH PAUSE header",
 }
+# Drawn by ffmpeg, so they are free of broadcast material.
+CLIPS = {"vbt/tests/bars-720.ts", "vbt/tests/bars-1080.ts"}
 # The files that pin a download by URL and sha256.
 PINS = [
-    FFMPEG,
+    "decode/build-ffmpeg.sh",
     "scoreboard/build.rs",
     "scoreboard/tools/prune_head.py",
     "scripts/fetch-testdata.sh",
     "vision/tools/train_digits.py",
 ]
-READS = [*PINS, ASSETS, STRIPS, PAUSES, STREAM, LEXICON, VISION, TOOLCHAIN]
+READS = [*PINS, ASSETS, STRIPS, PAUSES, LEXICON, VISION, TOOLCHAIN]
 
 SUBJECT = re.compile(
     r"(?:Revert \")?"
@@ -243,7 +247,10 @@ def crate_rules(texts: dict[str, str]):
             if HELPERS.isdisjoint(target["kind"]):
                 root = os.path.relpath(target["src_path"], ROOT)
                 code.add(root)
-                if ROOT_ATTRIBUTES not in texts.get(root, ""):
+                wanted = ROOT_ATTRIBUTES
+                if root == DECODE:
+                    wanted = wanted.partition("\n")[2]
+                if wanted not in texts.get(root, ""):
                     yield f"{root}:1: a crate root starts with ROOT_ATTRIBUTES of scripts/repo_rules.py"
         for name in sorted(code - CLIS):
             text = texts.get(name, "")
@@ -259,16 +266,6 @@ def crate_rules(texts: dict[str, str]):
         yield f"{where}: vision holds pixel code only"
     if not re.search(r'^channel = "\d+\.\d+\.\d+"$', texts[TOOLCHAIN], re.MULTILINE):
         yield f"{TOOLCHAIN}:1: pin the channel to a full version, because lints change between releases"
-
-    decode = re.search(r"\bDECODE_VF: &str =[^;]*;", texts[STREAM])
-    built = re.search(r"--enable-filter=([\w,]+)", texts[FFMPEG])
-    if not decode or not built:
-        yield f"{STREAM}:1: no DECODE_VF here, or no --enable-filter in {FFMPEG}, to compare"
-        return
-    used = set(re.findall(r'[",](?:\\\s+)?([a-z]\w*)(?=[=,"])', decode[0]))
-    if missing := used - set(built[1].split(",")):
-        where = at(FFMPEG, texts[FFMPEG], built.start())
-        yield f"{where}: the ffmpeg build lacks the filters {sorted(missing)} of DECODE_VF"
 
 
 def tables(text: str):
@@ -300,7 +297,7 @@ def asset_rules(texts: dict[str, str]):
             glyphs[name] = glyph[1]
         elif name.startswith("assets/") and name not in recognizer:
             yield f"{name}: has no section in {ASSETS}"
-        elif re.search(r"\.(?:jpe?g|mp4|png|rgb|ts|webp)$", name):
+        elif re.search(r"\.(?:jpe?g|mp4|png|rgb|ts|webp)$", name) and name not in CLIPS:
             yield f"{name}: test images go in the test data archive (scripts/fetch-testdata.sh)"
     # The number of files makes every new glyph change its row, or add one.
     for where, (span, *cells) in sections.get("glyphs", ("", []))[1]:

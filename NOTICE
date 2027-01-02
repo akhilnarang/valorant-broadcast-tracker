@@ -30,6 +30,16 @@ head to the 128 classes the scoreboard reads (blank, printable ASCII, the
 Latin-1 letters, space) and trims the character list to match. Nothing else
 in the model is changed.
 
+FFmpeg
+------
+
+vbt links the H.264 decoder and the scaler of FFmpeg 7.0.2 (https://ffmpeg.org), which
+decode/build-ffmpeg.sh downloads and builds without changes and without its GPL parts. They are
+licensed under the GNU Lesser General Public License, version 2.1 or later; a copy is in
+LICENSES/LGPL-2.1.txt. A binary of vbt contains them. Whoever passes one on has to pass on this
+notice and the licence text with it, and the source of vbt and of FFmpeg or an offer of that source,
+so that others can change FFmpeg and link vbt again.
+
 imaging resize
 --------------
 
